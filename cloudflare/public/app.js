@@ -396,7 +396,7 @@ function jobProgress(job) {
     job.progressState==="waiting_round"?"本轮已结束，等待其他账号完成后再计时":
     job.progressState==="running"?(job.verificationPending?"正在复查原提交（不重签）":retry?`第${retry}次重试执行中`:"首次执行中"):
     job.progressState==="retry_pending"?(job.verificationPending?`第${retry}次重试待执行（仅复查）`:`第${retry}次重试待执行`):"等待执行";
-  const lines=[`${accountName(job.account)}：${phase}`,`本账号已执行 ${attempt}/${job.max_attempts} 次；批次第${job.round}轮 · 本批并发${job.concurrency_limit}`];
+  const lines=[`${job.displayName||accountName(job.account)}：${phase}`,`本账号已执行 ${attempt}/${job.max_attempts} 次；批次第${job.round}轮 · 本批并发${job.concurrency_limit}`];
   if(!finished)lines.push(`剩余执行机会：${job.remainingAttempts}次`);
   if(job.nextAttemptText&&!finished)lines.push("下一次最早执行："+job.nextAttemptText+`（${job.timezone||"服务时区"}；仍需等待同组和执行位）`);
   if(job.fallback_reason)lines.push("并发调整："+job.fallback_reason+"；全局设置不变");

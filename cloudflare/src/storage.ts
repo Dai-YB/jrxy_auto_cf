@@ -5,7 +5,7 @@ import { syncGate } from "./execution";
 import { seal, unseal } from "./security";
 import { initializeDeviceId } from "./engine/device";
 import { notifyOption } from "./notify";
-import { accountValid, AUTHORIZATION_RETENTION_MS, displayName, identityKey } from "./identity";
+import { accountDisplayName, accountValid, AUTHORIZATION_RETENTION_MS, displayName, identityKey } from "./identity";
 import { cancelPendingAccount, purgeGrantedAccount, stopExpiredJobStatements } from "./expiry";
 
 export function validName(name: string): boolean { return /^[A-Za-z0-9\u4e00-\u9fa5][A-Za-z0-9_.\-\u4e00-\u9fa5]{0,31}$/.test(name); }
@@ -133,10 +133,23 @@ export function publicAccount(row: AccountRow, account: Account): Record<string,
   const { password, notifyKey, notifyOption: hiddenNotify, ...rest } = account;
   const option = notifyOption(account),now=Date.now(),expired=row.verified!==0&&!accountValid(row,now);
   const cleanupAt=row.grant_code_id&&row.authorization_until!=null?row.authorization_until+AUTHORIZATION_RETENTION_MS:null;
-  return { ...rest, name: row.name, deviceId: row.device_id, device_id: row.device_id,
+  return { ...rest, name: row.name, displayName:accountDisplayName(account,row.name), deviceId: row.device_id, device_id: row.device_id,
     school: account.schoolName, priority:row.priority??0, paused:Boolean(row.paused),verified:row.verified!==0,expired,renewable:row.verified!==0&&cleanupAt!==null&&cleanupAt>now,cleanup_at:cleanupAt,
     authorization_until:row.authorization_until ?? null,source:row.grant_code_id?"redemption":"admin",username_set:Boolean(account.username),password_set:Boolean(password),
     notify_set: Boolean(option.rcvOption), notify_method: option.method, notify_rcv: option.rcvOption };
+}
+// 只在管理员读取时解析名称，不把明文姓名复制进日志或任务表。
+export async function accountLabels(env:Env,names:string[]):Promise<Map<string,string>> {
+  const unique=[...new Set(names)];
+  const labels=new Map(unique.map(name=>[name,accountDisplayName(undefined,name)]));
+  if(!unique.length)return labels;
+  const rows=await env.DB.prepare("SELECT name,config FROM accounts WHERE deleted=0 AND name IN (SELECT value FROM json_each(?))")
+    .bind(JSON.stringify(unique)).all<{name:string;config:string}>();
+  await Promise.all(rows.results.map(async row=>{
+    const account=await unseal<Account>(row.config,env.ENCRYPTION_KEY,`account:${row.name}`);
+    labels.set(row.name,accountDisplayName(account,row.name));
+  }));
+  return labels;
 }
 export async function listAccounts(env: Env): Promise<Record<string, unknown>[]> {
   const now=Date.now(),timezone=settings(env).timezone;

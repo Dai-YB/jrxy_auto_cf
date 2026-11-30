@@ -1,13 +1,13 @@
 import { AppError, type Env, type Mode } from "./types";
 import { readJson } from "./security";
 import { authorize, signIn, signOut, rateLimit } from "./auth";
-import { deleteAccount, getAccount, listAccounts, publicAccount, saveAccount, saveLog, setPaused, setPausedBatch, setPriorities, extendAuthorizations } from "./storage";
+import { accountLabels, deleteAccount, getAccount, listAccounts, publicAccount, saveAccount, saveLog, setPaused, setPausedBatch, setPriorities, extendAuthorizations } from "./storage";
 import { notifyOption, sendNotify } from "./notify";
 import { admitJobs, dispatch, jobView, processJob } from "./jobs";
 import { localTime, scheduleView, tick, updateSchedule } from "./scheduler";
 import { extractDeviceId } from "./engine/device";
 import { settings } from "./config";
-import { AUTHORIZATION_RETENTION_MS } from "./identity";
+import { accountDisplayName, AUTHORIZATION_RETENTION_MS } from "./identity";
 import { safeExecutionReport } from "./diagnostics";
 import { executionView, updateExecution } from "./execution";
 import { createCodeBatch, listCodeBatches, listEnrollments, copyCodes, revokeCodes, revokeCode, publicRedemption, processEnrollment, dispatchEnrollments } from "./redemption";
@@ -87,7 +87,7 @@ async function api(request: Request, env: Env, ctx: ExecutionContext): Promise<R
         const {account}=await getAccount(env,name);
         if(notifyOption(account).method!==2 || !notifyOption(account).rcvOption)throw new AppError("请先保存并启用推送配置");
         await rateLimit(env,"notify-test:"+name,1,60_000);
-        const result=await sendNotify(account,`【测试推送】${account.displayName||name}`,"这是一条管理台测试消息，不会执行登录或签到。");
+        const result=await sendNotify(account,`【测试推送】${accountDisplayName(account,name)}`,"这是一条管理台测试消息，不会执行登录或签到。");
         await saveLog(env,name,"测试推送",result,"仅测试当前账号已保存的通知渠道");
         return json({ok:!result.startsWith("推送失败"),result});
       }
@@ -115,9 +115,23 @@ async function api(request: Request, env: Env, ctx: ExecutionContext): Promise<R
       NOT EXISTS(SELECT 1 FROM accounts a WHERE a.name=sign_log.account AND a.grant_code_id IS NOT NULL AND a.authorization_until<=?)
       AND NOT EXISTS(SELECT 1 FROM jobs j JOIN accounts a ON a.name=j.account WHERE j.batch_id=sign_log.batch_id AND a.grant_code_id IS NOT NULL AND a.authorization_until<=?)
       ORDER BY id DESC LIMIT ?`).bind(Date.now(),Date.now(),limit).all<any>();
+    const names=logs.results.flatMap(row=>row.account?[row.account]:row.kind.endsWith("汇总")?
+      String(row.detail??"").split("\n").flatMap(line=>line.includes("：")?[line.slice(0,line.indexOf("："))]:[]):[]);
+    const labels=await accountLabels(env,names);
     return json({ logs: logs.results.map(row => {
       let diagnostic=null;try{diagnostic=safeExecutionReport(JSON.parse(row.diagnostic??"null"));}catch{}
-      return {...row,diagnostic,ts:localTime(row.ts,settings(env).timezone)};
+      let kind=row.kind,detail=row.detail;
+      const displayName=row.account?labels.get(row.account):undefined;
+      if(displayName){
+        const marker=`[${row.account}]`;
+        kind=kind.endsWith(marker)?kind.slice(0,-marker.length)+`[${displayName}]`:`${kind}[${displayName}]`;
+      }else if(kind.endsWith("汇总")){
+        detail=String(detail??"").split("\n").map(line=>{
+          const separator=line.indexOf("："),label=labels.get(line.slice(0,separator));
+          return separator>=0&&label?label+line.slice(separator):line;
+        }).join("\n");
+      }
+      return {...row,kind,detail,displayName,diagnostic,ts:localTime(row.ts,settings(env).timezone)};
     }) });
   }
   if (path === "/api/logs/clear" && method === "POST") {

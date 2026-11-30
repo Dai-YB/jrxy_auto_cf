@@ -39,6 +39,8 @@ const progress=js.slice(js.indexOf("function jobProgress(job)"),js.indexOf("asyn
 const render=new Script(`const labels={success:'签到成功',no_task:'暂无待签任务',uncertain:'提交状态待确认',error:'执行异常'};const accountName=name=>name;${progress};jobProgress`)
   .runInNewContext();
 const sample={account:"模拟",attempts:1,max_attempts:6,round:2,concurrency_limit:1,remainingAttempts:5,nextAttemptText:"2026-01-01 22:10:00",fallback_reason:"上游异常改串行",verificationPending:true,result:{status:"uncertain",message:"unknown"}};
+const namedProgress=render({...sample,account:"u_11111111111111111111",displayName:"测试同学",progressState:"retry_pending"});
+assert.match(namedProgress,/^测试同学：/);assert.ok(!namedProgress.includes("u_11111111111111111111"),"账号列表尚未加载时也应使用任务API提供的名称");
 assert.match(render({...sample,progressState:"retry_pending"}),/第1次重试待执行（仅复查）/);
 assert.match(render({...sample,progressState:"waiting_round"}),/等待其他账号完成/);
 assert.match(render({...sample,progressState:"reporting"}),/不会重跑签到/);

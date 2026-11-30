@@ -1,10 +1,10 @@
 import { execute, type Checkpoint } from "./engine/sign";
-import { getAccount } from "./storage";
+import { accountLabels, getAccount } from "./storage";
 import { classify, notification, notifyHead, notifyOption, sendNotify } from "./notify";
 import { redact, requireConfigured, seal } from "./security";
 import { safeDiagnostic, safeExecutionReport, safeRequestTrace } from "./diagnostics";
 import { localTime, settings } from "./config";
-import { accountValid } from "./identity";
+import { accountDisplayName, accountValid } from "./identity";
 import { stopExpiredJobs } from "./expiry";
 import { AppError, EngineError, type Batch, type Env, type Job, type Mode, type Result } from "./types";
 import { expireSlots, ownsSlotSql, releaseSlot, reserveSlot, slotClaim, slotGate, syncGate } from "./execution";
@@ -201,7 +201,7 @@ async function finishReport(env: Env, job: Job, owner: string): Promise<void> {
       if (notifyClaim) {
         try {
           const { account } = await getAccount(env, job.account);
-          const content = notification(account.displayName||job.account, result, trigger, job.mode === "dry",
+          const content = notification(accountDisplayName(account,job.account), result, trigger, job.mode === "dry",
             job.attempt_started_at ?? job.created_at, job.finished_at ?? Date.now(), settings(env).timezone);
           push = await sendNotify(account, content.title, content.message);
         } catch { push = "推送失败：无法读取账号通知配置"; }
@@ -409,13 +409,14 @@ export async function jobView(env: Env, ids: string[]): Promise<Record<string, u
     j.checkpoint IS NOT NULL AS verification_pending,b.round,b.round_due,b.concurrency_limit,b.fallback_reason
     FROM jobs j JOIN batches b ON b.id=j.batch_id WHERE j.id IN (${ids.map(() => "?").join(",")})
     AND EXISTS(SELECT 1 FROM accounts a WHERE a.name=j.account AND a.deleted=0 AND a.verified=1 AND (a.authorization_until IS NULL OR a.authorization_until>?)) ORDER BY j.created_at,j.sequence_no`).bind(...ids,now).all<any>();
+  const labels=await accountLabels(env,rows.results.map(row=>row.account));
   return rows.results.map(row=>{
     const result=row.result?JSON.parse(row.result):null;
     if(result)result.executionReport=safeExecutionReport(result.executionReport)??undefined;
     const waitingRound=row.status==="pending"&&row.attempts>=row.round;
     const nextAt=row.status==="pending"&&!waitingRound?Math.max(row.next_at,row.round_due):null;
     const state=row.report_pending?"reporting":row.status==="running"?"running":row.status==="done"?"finished":waitingRound?"waiting_round":row.attempts>0?"retry_pending":"queued";
-    return {...row,result,status:row.report_pending?"running":row.status,progressState:state,remainingAttempts:Math.max(0,row.max_attempts-row.attempts),
+    return {...row,displayName:labels.get(row.account),result,status:row.report_pending?"running":row.status,progressState:state,remainingAttempts:Math.max(0,row.max_attempts-row.attempts),
       nextAttemptAt:nextAt,nextAttemptText:nextAt?localTime(nextAt,settings(env).timezone):null,timezone:`UTC${settings(env).timezone>=0?"+":""}${settings(env).timezone}`,verificationPending:Boolean(row.verification_pending)};
   });
 }

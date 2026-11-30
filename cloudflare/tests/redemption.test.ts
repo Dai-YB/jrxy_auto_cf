@@ -77,7 +77,8 @@ describe("one-time redemption enrollment",()=>{
       .bind(await seal({username:"student",password:"private-password"},e.ENCRYPTION_KEY,`enrollment:${first.row.id}`),oldHash,first.row.id).run();
     const repeated={...first.body,displayName:undefined};expect((await publicRedemption(request("/api/public/redemption/start",repeated),e,"/api/public/redemption/start")).status).toBe(202);
     await processEnrollment(e,first.row.id,loggedIn());expect((await enrollmentStatus(e,first.token) as any).status).toBe("succeeded");
-    expect((await listAccounts(e))[0].displayName).toBeUndefined();
+    const legacy=(await listAccounts(e))[0];expect(legacy.displayName).toBe("student");
+    expect((await getAccount(e,String(legacy.name))).account.displayName).toBeUndefined();
   });
   it("allows only one concurrent reservation and treats the same receipt idempotently",async()=>{
     const batch=await createCodeBatch(e,preset) as any;

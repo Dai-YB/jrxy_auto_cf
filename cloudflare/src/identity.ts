@@ -1,5 +1,9 @@
 import { createHmac } from "node:crypto";
-import { AppError, type Env } from "./types";
+import { AppError, type Account, type Env } from "./types";
+
+export function accountDisplayName(account:Pick<Account,"displayName"|"username">|undefined,id:string):string {
+  return account?.displayName?.trim() || (/^u_[a-f0-9]{20}$/i.test(id) ? account?.username?.trim() || "未命名账号" : id);
+}
 
 export function displayName(value: unknown): string {
   if (typeof value !== "string") throw new AppError("请填写姓名");
