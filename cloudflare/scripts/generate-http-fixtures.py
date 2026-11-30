@@ -67,8 +67,11 @@ for name in ['encryptAES', 'getApis']:
 
 
 class Adapter(requests.adapters.BaseAdapter):
-    def __init__(self, form):
+    def __init__(self, form, task_type=2, portal_chain=False, secret_fallback=False):
         self.form = form
+        self.apis = FixedUtils.getApis(task_type)
+        self.portal_chain = portal_chain
+        self.secret_fallback = secret_fallback
         self.calls = []
         self.login_pages = 0
         self.submitted = False
@@ -106,7 +109,12 @@ class Adapter(requests.adapters.BaseAdapter):
             body = json.dumps({'data': [{'id': 'tenant', 'name': SCHOOL, 'joinType': 'CLOUD' if self.form == 'iap' else 'CAS'}]})
         elif path.endswith('/tenant/info'):
             body = json.dumps({'data': [{'joinType': 'CLOUD' if self.form == 'iap' else 'CAS', 'ampUrl': 'https://school.campusphere.net/portal', 'ampUrl2': ''}]})
-        elif path == '/portal':
+        elif self.portal_chain and path in ('/portal', '/portal/'):
+            status = 301 if path == '/portal' else 302
+            headers = [('Location', '/portal/' if path == '/portal' else '/portal/session'),
+                       ('Set-Cookie', 'route=synthetic; Path=/portal; Secure')]
+            body = ''
+        elif path in ('/portal', '/portal/session'):
             status = 302
             service = urllib.parse.quote('https://school.campusphere.net/callback?sessionToken=synthetic-token', safe='')
             headers = [('Location', 'https://login.example.edu/authserver/login?service=' + service), ('Set-Cookie', 'portal=original; Path=/; Secure')]
@@ -139,14 +147,16 @@ class Adapter(requests.adapters.BaseAdapter):
         elif path == '/callback':
             body = 'ok'
             headers = [('Set-Cookie', 'MOD_AUTH_CAS=synthetic-auth; Path=/; Secure')]
-        elif path.endswith('getStuAttendacesInOneDay'):
+        elif path == '/' + self.apis[0]:
             body = json.dumps({'datas': {'unSignedTasks': [] if self.submitted else [TASK], 'signedTasks': [TASK] if self.submitted else [], 'leaveTasks': []}})
-        elif path.endswith('detailSignInstance'):
+        elif path == '/' + self.apis[1]:
             body = json.dumps({'datas': TASK})
         elif path.endswith('getSecretKey/v-920'):
+            if self.secret_fallback and parsed.hostname == 'data-xxt.aichaoxing.com':
+                return {'status': 503, 'headers': [], 'body': 'synthetic unavailable'}
             encrypted = PKCS1_v1_5.new(RSA.import_key(protocol['NATIVE_PRIVATE_KEY_PEM']).publickey(), randfunc=lambda n: bytes([1]) * n).encrypt(b'random|loginraw|9hriwfra')
             body = json.dumps({'data': base64.b64encode(encrypted).decode()})
-        elif path.endswith('submitSign'):
+        elif path == '/' + self.apis[2]:
             self.submitted = True
             body = '{"message":"SUCCESS"}'
         else:
@@ -165,18 +175,28 @@ for statement in protocol_tree.body:
 load('jrxy-engine/scripts/merged_ios_v4_submit.py', {'SecretError','fetch_secrets','key_candidates','interleave','aes_cbc_pkcs7_b64','rsa_encrypt','rsa_decrypt_text','des_b64','submit_ios_v4','_main'}, protocol)
 
 
-class Args:
+web_tree = ast.parse((ROOT / 'web-server/app.py').read_text(encoding='utf-8'))
+web_run = next(node for node in web_tree.body if isinstance(node, ast.FunctionDef) and node.name == 'run_account')
+web_command = next(node.value for node in web_run.body if isinstance(node, ast.Assign)
+                   and any(isinstance(target, ast.Name) and target.id == 'cmd' for target in node.targets))
+
+
+class Args(argparse.ArgumentParser):
     def __init__(self, mode):
+        super().__init__()
         self.mode = mode
-    def add_argument(self, *_, **__):
-        pass
     def parse_args(self):
-        return types.SimpleNamespace(config='synthetic.yml', device_id='fixed-device', lon=None, lat=None, address=None,
-                                     submit=self.mode == 'submit', variant='fkey_cat', max_tries=1, protocol='ios', userid=None, sign_mode='hash')
+        if self.mode in ('dry', 'submit'):
+            command = eval(compile(ast.Expression(web_command), 'original-web-command', 'eval'),
+                           {'ENGINE_PY': 'python', 'SUBMIT_SCRIPT': 'merged_ios_v4_submit.py',
+                            'dry': self.mode == 'dry', 'yml': 'synthetic.yml', 'did': 'fixed-device'})
+            return super().parse_args(command[4:])
+        return super().parse_args(['--config', 'synthetic.yml'])
 
 
-def capture(form, mode):
-    adapter = Adapter(form)
+def capture(form, mode, task_type=2, portal_chain=False, secret_fallback=False):
+    adapter = Adapter(form, task_type, portal_chain, secret_fallback)
+    user = {**USER, 'type': task_type}
     scope = {'Utils': FixedUtils, 'BeautifulSoup': BeautifulSoup, 'urllib': urllib, 're': re, 'json': json,
              'requests': requests, 'HTTP_TIMEOUT': (10, 30), 'HTTPAdapter': requests.adapters.HTTPAdapter,
              'Retry': requests.packages.urllib3.util.retry.Retry, 'print': lambda *_, **__: None}
@@ -195,7 +215,7 @@ def capture(form, mode):
     load('jrxy-engine/actions/autoSign.py', {'AutoSign'}, scope)
     results = []
     common = {**scope, 'argparse': types.SimpleNamespace(ArgumentParser=lambda: Args(mode)),
-              'yaml': types.SimpleNamespace(safe_load=lambda _: {'users': [{'user': copy.deepcopy(USER)}]}),
+              'yaml': types.SimpleNamespace(safe_load=lambda _: {'users': [{'user': copy.deepcopy(user)}]}),
               'open': lambda *_, **__: io.StringIO('synthetic'), '__file__': str(ROOT / 'jrxy-engine/scripts/synthetic.py'),
               'os': types.SimpleNamespace(path=os.path, getenv=lambda _: None, urandom=lambda n: bytes(n)),
               'sys': types.SimpleNamespace(exit=lambda code: (_ for _ in ()).throw(AssertionError('Unexpected exit: ' + str(code)))),
@@ -212,6 +232,10 @@ def capture(form, mode):
         exec(compile(ast.Module(body=[main], type_ignores=[]), 'original-entry', 'exec'), common)
         common['main']()
     expected={'login':8,'range':10,'dry':17,'submit':18}[mode]
+    if portal_chain:
+        expected += 4 if mode in ('dry', 'submit') else 2
+    if secret_fallback and mode in ('dry', 'submit'):
+        expected += 1
     if len(adapter.calls)!=expected:
         raise AssertionError('Original entry stopped early: '+form+':'+mode)
     if mode in ('dry','submit') and results!=[mode if mode=='dry' else 'success']:
@@ -224,11 +248,28 @@ def capture(form, mode):
                 raise AssertionError('Unexpected RSA request size')
             data['p'] = '<RSA ciphertext>'
             call['request']['body'] = json.dumps(data)
-    return {'name': form + ':' + mode, 'form': form, 'mode': mode, 'user': USER, 'deviceId': 'fixed-device', 'calls': adapter.calls}
+    suffix = (':sign' if task_type == 1 else '') + (':redirects' if portal_chain else '') + (':secret-fallback' if secret_fallback else '')
+    return {'name': form + ':' + mode + suffix, 'form': form, 'mode': mode, 'user': user, 'deviceId': 'fixed-device', 'calls': adapter.calls}
 
 
 if __name__ == '__main__':
-    result = {'uuid': FIXED_UUID, 'cases': [capture(form, mode) for form in ['casLoginForm','pwdFromId','loginFromId','iap'] for mode in ['login','range','dry','submit']]}
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--check', action='store_true', help='Verify committed fixtures without rewriting them')
+    args = parser.parse_args()
+    cases = [capture(form, mode, task_type) for task_type in (2, 1)
+             for form in ['casLoginForm','pwdFromId','loginFromId','iap'] for mode in ['login','range','dry','submit']]
+    cases += [capture('iap', mode, portal_chain=True) for mode in ['login','range','dry','submit']]
+    cases += [capture('iap', mode, task_type, secret_fallback=True) for task_type in (2, 1) for mode in ['dry','submit']]
+    source_paths = ['web-server/app.py'] + ['jrxy-engine/actions/' + name + '.py' for name in ['wiseLoginService','casLogin','iapLogin','autoSign','utils']]
+    source_paths += ['jrxy-engine/scripts/' + name + '.py' for name in ['merged_ios_v4_submit','test_login','fetch_sign_range']]
+    source_paths += ['cloudflare/scripts/generate-' + name + '-fixtures.py' for name in ['http','parity','scheduler']]
+    sources = {path: hashlib.sha256((ROOT / path).read_text(encoding='utf-8').encode('utf-8')).hexdigest() for path in source_paths}
+    result = {'uuid': FIXED_UUID, 'sources': sources, 'cases': cases}
     output = ROOT / 'cloudflare/tests/fixtures/original-http.json'
-    output.write_text(json.dumps(result, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-    print('Generated 16 traces from original Python entry points; all HTTP is synthetic, socket access disabled.')
+    content = json.dumps(result, ensure_ascii=False, indent=2) + '\n'
+    if args.check:
+        if output.read_text(encoding='utf-8') != content:
+            raise SystemExit('Original HTTP fixtures differ; regenerate and review the request changes.')
+    else:
+        output.write_text(content, encoding='utf-8')
+    print(f'{"Verified" if args.check else "Generated"} {len(cases)} traces from original Python entry points; all HTTP is synthetic, socket access disabled.')

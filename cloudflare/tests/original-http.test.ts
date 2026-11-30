@@ -13,6 +13,12 @@ function normalizeRsa(body:string):string {
 
 beforeEach(async()=>{await reset();});
 describe("request traces captured from original Python entry points",()=>{
+  it("covers both task types, every original login form and all four Web operations",()=>{
+    for(const type of [1,2])for(const form of ["casLoginForm","pwdFromId","loginFromId","iap"])for(const mode of ["login","range","dry","submit"])
+      expect(original.cases.some(scenario=>scenario.user.type===type&&scenario.form===form&&scenario.mode===mode)).toBe(true);
+    expect(original.cases.filter(scenario=>scenario.name.endsWith(":redirects"))).toHaveLength(4);
+    expect(original.cases.filter(scenario=>scenario.name.endsWith(":secret-fallback"))).toHaveLength(4);
+  });
   it("does not skip discovery or share login cookies between same-school accounts",async()=>{
     const scenario=original.cases.find(value=>value.name==="iap:login")!;let index=0;
     const transport=vi.fn(async(_input,init)=>{
@@ -44,8 +50,14 @@ describe("request traces captured from original Python entry points",()=>{
       expect(actual).toEqual(scenario.calls.map(call=>call.request));
       expect(result.status).toBe(scenario.mode==="dry"?"dry":"success");
       expect(result.requestTrace).toHaveLength(scenario.calls.length);
-      expect(result.requestTrace!.every(request=>request.outcome==="completed")).toBe(true);
+      expect(result.requestTrace!.map(request=>request.outcome)).toEqual(scenario.calls.map(call=>call.response.status>=500?"failed":"completed"));
       expect(result.requestTrace!.map(request=>request.requestIndex)).toEqual(scenario.calls.map((_,index)=>index+1));
+      const full=scenario.mode==="dry"||scenario.mode==="submit";
+      expect(result.requestTrace!.filter(request=>request.stage==="tenant_list")).toHaveLength(full?3:1);
+      expect(result.requestTrace!.filter(request=>request.stage==="tenant_info")).toHaveLength(full?2:1);
+      expect(result.requestTrace!.filter(request=>request.stage==="portal"&&request.redirectCount===0)).toHaveLength(full?2:1);
+      expect(result.requestTrace!.filter(request=>request.stage==="login_submit")).toHaveLength(1);
+      expect(result.requestTrace!.filter(request=>request.stage==="task_list")).toHaveLength(scenario.mode==="login"?0:scenario.mode==="range"?1:2);
       expect(transport.mock.calls.filter(([url])=>String(url).endsWith("/submitSign"))).toHaveLength(scenario.mode==="submit"?1:0);
     }finally{transport.mockRestore();random.mockRestore();fixed.mockRestore();}
   });

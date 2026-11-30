@@ -119,6 +119,8 @@ export async function login(account: Account, session = new Session(), mode: Mod
   try {
     if (account.httpProxy) throw new EngineError("已保留原 HTTP 代理配置，但纯 Workers 尚无等价 requests 代理适配；不会忽略代理直连，请先确认部署架构", "unsupported");
     const submission=mode==="dry"||mode==="submit";
+    // 原Web的merged_ios_v4_submit._main先发现门户，随后wise.login再次发现。
+    // 探测和签到共用这条链；登录测试/范围查询仅调用wise.login，不做前一轮。
     if(submission)await discover(session,account.schoolName);
     const {tenant,landing}=await discover(session,account.schoolName);
     const host = new URL(tenant.campus).origin + "/";
@@ -128,6 +130,7 @@ export async function login(account: Account, session = new Session(), mode: Mod
     if (tenant.joinType === "CLOUD") await iap(session, account, landing.url);
     else await cas(session, account, landing.url);
     if (!session.jar.names().length) throw new EngineError("登录跳转未获得会话 Cookie，无法确认登录成功");
+    // 原完整入口在登录后重新取tenantId；不能用首轮结果或缓存跳过此请求。
     const tenantId=submission?String((await tenantItem(session,account.schoolName)).id):tenant.id;
     session.at("request");
     return { session, host, tenantId, sessionToken: sessionToken || session.jar.get("sessionToken", host) };
