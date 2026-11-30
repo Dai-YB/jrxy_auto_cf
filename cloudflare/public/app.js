@@ -6,8 +6,10 @@ const pendingKey = "jrxy_pending_jobs_v2";
 let csrfToken = "", signedIn = false, editingName = "", originalDevice = "", accounts = [], filter = "all";
 let toastTimer, pollBusy = false, confirmResolve, visibleTaskKey = "", scheduleDirty = false;
 const pending = new Map(), selectedAccounts=new Set();
-let executionDirty=false,codeCursors=[null],codePage=0,codeNextCursor=null,codeLoading=false;
-function visibleAccounts(){const query=$("accountSearch").value.trim().toLocaleLowerCase();return accounts.filter(account=>(filter==="all"||(filter==="paused"?account.paused:!account.paused))&&[account.name,account.displayName,account.schoolName,account.username].some(value=>String(value??"").toLocaleLowerCase().includes(query)));}
+let executionDirty=false,codeCursors=[null],codePage=0,codeNextCursor=null,codeLoading=false,bulkBusy=false,extensionAttempt=null;
+const extensionKey="jrxy_pending_extension_v1";
+function matchesAccountFilter(account,selected){if(selected==="all")return true;if(selected==="verifying")return account.verified===false;if(account.verified===false)return false;if(selected==="expired")return Boolean(account.expired);return !account.expired&&(selected==="paused"?account.paused:!account.paused);}
+function visibleAccounts(){const query=$("accountSearch").value.trim().toLocaleLowerCase();return accounts.filter(account=>matchesAccountFilter(account,filter)&&[account.name,account.displayName,account.schoolName,account.username].some(value=>String(value??"").toLocaleLowerCase().includes(query)));}
 
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -52,6 +54,7 @@ function showLogin() {
   pending.clear();
   for(const dialog of [$("accountDialog"),$("confirmDialog")])if(dialog.open)dialog.close();
   if(confirmResolve){confirmResolve(false);confirmResolve=null;}
+  $("bulkAccountResult").hidden=true;$("bulkAccountResult").textContent="";bulkBusy=false;extensionAttempt=null;
   $("accountForm").reset();$("accountRows").replaceChildren();$("accountCards").replaceChildren();$("logList").replaceChildren();
   $("taskDiagnostics").replaceChildren();delete $("taskDiagnostics").dataset.reportKey;
   $("codeBatchForm").reset();$("codeBatchList").replaceChildren();$("enrollmentList").replaceChildren();hideGeneratedCodes();
@@ -97,7 +100,7 @@ function networkBudgetText(network) {
 async function loadStatus(updateForm=false) {
   const status=await api("/api/status");if(!signedIn)return;
   $("accountCount").textContent=status.account_count;$("pausedCount").textContent=status.paused_count;
-  $("activeCount").textContent=(status.account_count-status.paused_count)+" 个账号正常运行";
+  $("activeCount").textContent=(status.account_count-status.paused_count-(status.expired_count||0)-(status.verifying_count||0))+" 个账号正常运行 · "+(status.expired_count||0)+" 个已到期 · "+(status.verifying_count||0)+" 个待验证";
   $("serverTime").textContent=status.server_time;
   $("scheduleTime").textContent=status.scheduler.time;
   $("scheduleBadge").textContent=status.scheduler.enabled?"已开启":"未开启";
@@ -119,18 +122,30 @@ async function loadAccounts() {
 }
 function accountLabel(account) { return account.displayName||account.name; }
 function accountName(name) { const account=accounts.find(item=>item.name===name);return account?accountLabel(account):name; }
+function verificationLabel(account) {
+  if(account.verification_status==="ready")return "验证通过 · 待启用";
+  if(account.verification_status==="verifying")return `后台验证中（${account.verification_attempts||1}/${account.verification_max_attempts||3}）`;
+  return account.verification_attempts?`等待重试（${account.verification_attempts}/${account.verification_max_attempts||3}）`:"已添加 · 待验证";
+}
 function identity(account) {
   const block=element("div",undefined,"account-identity");
-  const select=element("input",undefined,"account-select");select.type="checkbox";select.checked=selectedAccounts.has(account.name);select.setAttribute("aria-label",`选择 ${accountLabel(account)} ${account.username}`);
+  const select=element("input",undefined,"account-select");select.type="checkbox";select.checked=selectedAccounts.has(account.name);select.disabled=bulkBusy;select.setAttribute("aria-label",`选择 ${accountLabel(account)} ${account.username}`);
   select.addEventListener("change",()=>{if(select.checked)selectedAccounts.add(account.name);else selectedAccounts.delete(account.name);renderAccounts();});
   block.append(select,element("span",accountLabel(account).slice(0,1),"account-avatar"));
   const info=element("div");info.append(element("b",accountLabel(account)),element("small",account.schoolName),element("small",account.username,"student"));
   info.append(element("small",(account.priority>0?"优先 · ":"")+"权重 "+(account.priority||0),"priority-label"));
-  if(account.authorization_until)info.append(element("small","有效至 "+new Date(account.authorization_until).toLocaleString(),"grant-expiry"));
+  if(account.verified===false){
+    info.append(element("small","后台验证通过后才启用，授权尚未计时","grant-expiry"));
+    if(account.verification_next_at)info.append(element("small","最早重试 "+new Date(account.verification_next_at).toLocaleString(),"grant-expiry"));
+  }
+  if(account.authorization_until)info.append(element("small",(account.expired?"已到期 ":"有效至 ")+(account.expiryText||new Date(account.authorization_until).toLocaleString())+(account.timezone?"（"+account.timezone+"）":""),"grant-expiry"));
+  if(account.expired&&account.cleanupText)info.append(element("small","未续期将在 "+account.cleanupText+" 后清理","grant-expiry"));
   block.append(info);return block;
 }
 function accountActions(account,mobile=false) {
   const actions=element("div",undefined,mobile?"card-actions":"row-actions");
+  if(account.verified===false){actions.append(element("span",verificationLabel(account),"field-note"),button("取消验证",()=>removeAccount(account),"text-button danger-text"));return actions;}
+  if(account.expired){actions.append(element("span","已到期 · 勾选后可延期","field-note"),button("删除",()=>removeAccount(account),"text-button danger-text"));return actions;}
   const sign=button("签到",()=>runAccount(account.name,"submit"),"soft-primary");sign.disabled=account.paused;
   if(account.paused)sign.title="账号已暂停，恢复后才能签到";
   actions.append(button("编辑",()=>openAccount(account.name),"text-button"),button("探测",()=>runAccount(account.name,"dry"),"text-button"),sign,
@@ -140,7 +155,8 @@ function accountActions(account,mobile=false) {
 function renderAccounts() {
   const visible=visibleAccounts().sort((a,b)=>(b.priority||0)-(a.priority||0));
   $("selectedCount").textContent=`已选${selectedAccounts.size}个`;
-  $("applyPriority").disabled=!selectedAccounts.size;
+  for(const id of ["applyPriority","extendAccounts","pauseAccounts","resumeAccounts"])$(id).disabled=bulkBusy||!selectedAccounts.size;
+  $("extendValue").disabled=bulkBusy;$("extendUnit").disabled=bulkBusy;$("selectAccounts").disabled=bulkBusy;
   $("selectAccounts").checked=visible.length>0&&visible.every(account=>selectedAccounts.has(account.name));
   $("selectAccounts").indeterminate=visible.some(account=>selectedAccounts.has(account.name))&&!$("selectAccounts").checked;
   $("listCount").textContent=String(accounts.length);$("accountRows").replaceChildren();$("accountCards").replaceChildren();
@@ -152,23 +168,76 @@ function renderAccounts() {
     const type=element("td");type.append(badge(account.type===1?"签到":"查寝"));
     const position=element("td",account.address||"未设置位置","position-cell");
     if(account.lon!=null&&account.lat!=null)position.append(element("small",account.lon+", "+account.lat));
-    const state=element("td");state.append(badge(account.paused?"已暂停":"正常",account.paused?"paused":"ok"));
+    const state=element("td");state.append(badge(account.verified===false?verificationLabel(account):account.expired?"已到期 · 可续期":account.paused?"已暂停":"正常",account.verified===false||account.expired?"warn":account.paused?"paused":"ok"));
     const actions=element("td");actions.append(accountActions(account));tr.append(name,type,position,state,actions);$("accountRows").append(tr);
-    const card=element("article",undefined,"account-card");const top=element("div",undefined,"card-top");top.append(identity(account),badge(account.paused?"已暂停":account.type===1?"签到":"查寝",account.paused?"paused":"ok"));
+    const card=element("article",undefined,"account-card");const top=element("div",undefined,"card-top");top.append(identity(account),badge(account.verified===false?verificationLabel(account):account.expired?"已到期 · 可续期":account.paused?"已暂停":account.type===1?"签到":"查寝",account.verified===false||account.expired?"warn":account.paused?"paused":"ok"));
     card.append(top,element("p",account.address||"未设置签到位置","card-position"),accountActions(account,true));$("accountCards").append(card);
   }
-  const active=accounts.filter(account=>!account.paused).length;
-  $("batchHint").textContent=accounts.length?`${active} 个正常账号 · ${accounts.length-active} 个已暂停` : "先添加账号，再进行探测或签到。";
-  $("batchDry").disabled=!accounts.length;$("batchSubmit").disabled=!active;
+  const active=accounts.filter(account=>account.verified!==false&&!account.expired&&!account.paused).length,expired=accounts.filter(account=>account.expired).length,verifying=accounts.filter(account=>account.verified===false).length;
+  $("batchHint").textContent=accounts.length?`${active} 个正常账号 · ${accounts.length-active-expired-verifying} 个已暂停 · ${expired} 个已到期 · ${verifying} 个待验证` : "先添加账号，再进行探测或签到。";
+  $("batchDry").disabled=accounts.length===expired+verifying;$("batchSubmit").disabled=!active;
 }
 $("selectAccounts").addEventListener("change",()=>{for(const account of visibleAccounts())if($("selectAccounts").checked)selectedAccounts.add(account.name);else selectedAccounts.delete(account.name);renderAccounts();});
 $("priorityForm").addEventListener("submit",async event=>{
-  event.preventDefault();const names=[...selectedAccounts],priority=Number($("batchPriority").value);if(!names.length)return;
+  event.preventDefault();if(bulkBusy)return;const names=[...selectedAccounts],priority=Number($("batchPriority").value);if(!names.length)return;
   if(!Number.isInteger(priority)||priority<0||priority>100){showError(new Error("权重必须为0～100的整数"));return;}
   if(names.length>100){showError(new Error("每次最多设置100个账号"));return;}
   if(!await confirmAction("批量设置签到权重？",`将${names.length}个账号的权重设为${priority}。数值越大越优先；只影响之后创建的批次。`,"保存权重"))return;
   $("applyPriority").disabled=true;
   try{const result=await api("/api/accounts/priority/batch","POST",{names,priority});selectedAccounts.clear();await loadAccounts();toast(`已更新${result.updated}个账号的权重`);}catch(error){showError(error);}finally{renderAccounts();}
+});
+function bulkAccountSummary(result,action) {
+  const reasons=result.reasons||{},notes=[];
+  if(reasons.unverified)notes.push(`后台待验证${reasons.unverified}个（通过后才能操作）`);
+  if(reasons.unlimited)notes.push(`无限期手动账号${reasons.unlimited}个`);
+  if(reasons.unavailable)notes.push(`不存在或已删除${reasons.unavailable}个`);
+  if(reasons.retentionExpired)notes.push(`已超过7天保留期${reasons.retentionExpired}个`);
+  if(reasons.insufficient)notes.push(`增加后仍到期或超出范围${reasons.insufficient}个（未修改，请增加时长）`);
+  if(reasons.expired)notes.push(`已到期${reasons.expired}个（请先延期）`);
+  const lines=[`${action}：已更新${result.updated}个，未修改${result.unchanged||0}个，跳过${result.skipped}个。`];
+  if(notes.length)lines.push(notes.join("；"));
+  if(result.inFlight)lines.push(`${result.inFlight}个账号已进入提交阶段，请求无法撤回，请核对最终结果。`);
+  return lines.join("\n");
+}
+function selectedBulkNames() {
+  const names=[...selectedAccounts].sort();if(!names.length)throw new Error("请先勾选账号");
+  if(names.length>100)throw new Error("每次最多操作100个账号，请减少选择");return names;
+}
+function showBulkResult(text) {$("bulkAccountResult").textContent=text;$("bulkAccountResult").hidden=false;}
+async function extensionRequest(names,durationValue,durationUnit) {
+  const bytes=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(JSON.stringify([names,durationValue,durationUnit])));
+  const fingerprint=Array.from(new Uint8Array(bytes),value=>value.toString(16).padStart(2,"0")).join("");
+  if(!extensionAttempt)try{extensionAttempt=JSON.parse(sessionStorage.getItem(extensionKey)||"null");}catch{}
+  if(extensionAttempt&&extensionAttempt.fingerprint!==fingerprint){
+    if(!await confirmAction("上次延期结果尚未确认", "你更改了延期对象或时长。请先核对账号截止时间；继续会作为新的一笔延期，不是重试上次请求。","另建延期操作"))return null;
+    extensionAttempt=null;
+  }
+  if(!extensionAttempt||typeof extensionAttempt.requestId!=="string"||!/^[-a-f0-9]{36}$/i.test(extensionAttempt.requestId))extensionAttempt={fingerprint,requestId:crypto.randomUUID()};
+  sessionStorage.setItem(extensionKey,JSON.stringify(extensionAttempt));
+  return {names,durationValue,durationUnit,requestId:extensionAttempt.requestId};
+}
+$("extendUnit").addEventListener("change",()=>{$("extendValue").max=$("extendUnit").value==="days"?"365":"8760";});
+$("extendAccounts").addEventListener("click",async()=>{
+  if(bulkBusy)return;clearErrors();
+  try{
+    const names=selectedBulkNames(),durationValue=Number($("extendValue").value),durationUnit=$("extendUnit").value;
+    if(!Number.isInteger(durationValue)||durationValue<1||durationValue>(durationUnit==="days"?365:8760))throw new Error("请输入有效正整数时长，每次最长365天");
+    if(!await confirmAction("延长所选账号授权？",`对${names.length}个账号，在各自原截止时间后增加${durationValue}${durationUnit==="days"?"天":"小时"}，不统一截止日期。暂停状态不变，不立即签到。已到期超过7天、无限期或增加后仍到期的账号会跳过。`,"确认延期"))return;
+    bulkBusy=true;renderAccounts();const body=await extensionRequest(names,durationValue,durationUnit);if(!body)return;
+    const result=await api("/api/accounts/authorization/extend","POST",body);
+    if(!Number.isInteger(result.updated)||!Number.isInteger(result.skipped)||!result.reasons)throw new Error("延期响应不完整，请使用相同参数重试确认");
+    extensionAttempt=null;sessionStorage.removeItem(extensionKey);
+    if(!signedIn)return;selectedAccounts.clear();showBulkResult(bulkAccountSummary(result,"授权延期"));await refresh();
+  }catch(error){showError(error);if(extensionAttempt)showBulkResult("延期结果尚未确认：请保留相同账号和时长后重试，同一请求不会重复加时；也可先刷新核对截止日期。");}
+  finally{bulkBusy=false;renderAccounts();}
+});
+for(const [id,paused] of [["pauseAccounts",true],["resumeAccounts",false]])$(id).addEventListener("click",async()=>{
+  if(bulkBusy)return;clearErrors();
+  try{
+    const names=selectedBulkNames();
+    if(!await confirmAction(paused?"暂停所选账号？":"恢复所选账号？",paused?`暂停${names.length}个账号的新签到，取消尚未提交的旧任务。已发出的请求无法撤回。`:`恢复${names.length}个账号参加后续计划，不立即签到、不补跑旧任务、不改变全局计划开关。到期账号需先延期。`,paused?"确认暂停":"确认恢复"))return;
+    bulkBusy=true;renderAccounts();const result=await api("/api/accounts/pause/batch","POST",{names,paused});if(!signedIn)return;selectedAccounts.clear();showBulkResult(bulkAccountSummary(result,paused?"批量暂停":"批量恢复"));await refresh();await pollJobs();
+  }catch(error){showError(error);}finally{bulkBusy=false;renderAccounts();}
 });
 $("parallelism").addEventListener("change",()=>executionDirty=true);
 $("executionForm").addEventListener("submit",async event=>{
@@ -246,7 +315,9 @@ async function loadEnrollments(){
     const item=element("details",undefined,"log-entry"),summary=element("summary"),info=element("div",undefined,"log-text");
     info.append(element("b","授权码 …"+attempt.suffix),element("small",attempt.createdAt+"（"+attempt.timezone+"）"));
     summary.append(info,badge(states[attempt.status]||attempt.status,attempt.status==="failed"?"bad":attempt.status==="succeeded"?"ok":"warn"));item.append(summary);
-    const d=attempt.diagnostic,lines=[attempt.message||states[attempt.status]||attempt.status];
+    const d=attempt.diagnostic,lines=[attempt.message||states[attempt.status]||attempt.status,`已验证${attempt.attempts??0}/${attempt.maxAttempts??3}次`];
+    if(attempt.nextAttemptText&&attempt.status==="pending")lines.push("下一次最早验证："+attempt.nextAttemptText);
+    if(attempt.notificationResult)lines.push("开通通知："+attempt.notificationResult);
     const phases={send:"发送请求并等待首次响应",headers:"处理响应头与Cookie",body:"读取响应正文",decode:"解码响应正文",json:"解析JSON响应"};
     if(d){
       const kind=d.kind==="timeout"&&d.timeoutMs!=null?(d.phase==="send"?"等待首次响应超时":d.phase==="body"?"正文无读取进展超时":kinds.timeout):kinds[d.kind];
@@ -277,13 +348,14 @@ async function togglePaused(account) {
   await refresh();await pollJobs();
 }
 async function removeAccount(account) {
-  const note=account.source==="redemption"?"该授权账号的凭据、设备绑定与关联记录将被删除，授权码不会恢复可用。":"账号配置将删除，设备绑定仍会保留。";
+  const note=account.verified===false?"本次后台验证会被取消，临时资料会删除，仍有效且未撤销的授权码可重新使用。":account.source==="redemption"?"该授权账号的凭据、设备绑定与关联记录将被删除，授权码不会恢复可用。":"账号配置将删除，设备绑定仍会保留。";
   if(!await confirmAction("删除账号？",`删除「${accountLabel(account)}」（${account.username}）？${note}此操作不能撤销。`,"删除账号",true))return;
   await api("/api/accounts/"+encodeURIComponent(account.name),"DELETE");toast("账号已删除");await refresh();
 }
 function persistTasks() { sessionStorage.setItem(pendingKey,JSON.stringify([...pending.values()].map(({ids,mode})=>({ids,mode,label:(modes[mode]||"任务")+" · "+ids.length+"个账号"})))); }
 function admissionNotice(result) {
   const reasons=result.reasons||{},skips=[];
+  if(reasons.unverified)skips.push(`后台待验证${reasons.unverified}个`);
   if(reasons.paused)skips.push(`已暂停${reasons.paused}个`);
   if(reasons.busy)skips.push(`正被登录测试、探测等操作占用${reasons.busy}个`);
   if(reasons.unavailable)skips.push(`已到期、删除或失效${reasons.unavailable}个`);
@@ -344,7 +416,7 @@ async function pollJobs() {
       if(!signedIn)return;
       if(jobs.length!==task.ids.length){
         pending.delete(key);persistTasks();task.resolve?.([]);
-        if(key===visibleTaskKey){$("taskDetail").textContent="部分账号已到期或删除，相关任务记录已清理。";$("taskDiagnostics").replaceChildren();delete $("taskDiagnostics").dataset.reportKey;}
+        if(key===visibleTaskKey){$("taskDetail").textContent="部分账号已到期、删除或任务记录已清理；到期7天内可在账号列表续期，旧任务不会补跑。";$("taskDiagnostics").replaceChildren();delete $("taskDiagnostics").dataset.reportKey;}
         continue;
       }
       const done=jobs.filter(job=>job.status==="done").length;

@@ -33,11 +33,15 @@ export function notifyUrl(rcv: string): string {
 function formatTime(time: number, offset = 8): string {
   return new Date(time + offset*3600_000).toISOString().slice(0,19).replace("T"," ");
 }
+export function namedNotificationTitle(name:string,label:string):string {
+  const title=[...label].slice(0,31).join("");
+  return `${[...name].slice(0,Math.max(1,31-[...title].length)).join("")} ${title}`;
+}
 export function notification(name: string, result: Result, trigger: string, dry: boolean, started: number, ended: number, offset = 8): { title: string; message: string } {
   const label = classify(result);
   const output = result.detail?.trim() || result.message.trim() || "(无输出)";
   return {
-    title: `【${notifyHead(label)}】${name}`,
+    title: namedNotificationTitle(name,["error","fail"].includes(result.status)?(dry?"探测失败":"签到失败"):notifyHead(label)),
     message: [`**${label}**`, `- 账号：${name}`, `- 触发：${trigger}${dry ? "探测" : "签到"}`,
       `- 开始：${formatTime(started,offset)}`, `- 结束：${formatTime(ended,offset)}`, "```\n" + output.slice(-1200) + "\n```"].join("\n\n")
   };

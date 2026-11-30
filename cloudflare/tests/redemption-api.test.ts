@@ -1,6 +1,6 @@
 import {beforeEach,describe,expect,it,vi} from "vitest";
 import {env} from "cloudflare:workers";
-import {reset,applyD1Migrations,createExecutionContext,createMessageBatch,getQueueResult} from "cloudflare:test";
+import {reset,applyD1Migrations,createExecutionContext,waitOnExecutionContext,createMessageBatch,getQueueResult} from "cloudflare:test";
 import {randomBytes} from "node:crypto";
 import worker from "../src/index";
 import {adminHeaders} from "./helpers";
@@ -8,7 +8,7 @@ import type {Env} from "../src/types";
 const bindings=env as unknown as Env&{TEST_MIGRATIONS:any[]};let e:Env;
 const origin="https://manager.example";
 beforeEach(async()=>{await reset();await applyD1Migrations(bindings.DB,bindings.TEST_MIGRATIONS);e={...bindings,JOBS:{send:vi.fn().mockResolvedValue(undefined)} as any,ASSETS:{fetch:vi.fn(async request=>new Response(new URL(request.url).pathname))} as any};});
-async function call(path:string,body?:unknown,headers:Record<string,string>={}){return worker.fetch(new Request(origin+path,{method:body===undefined?"GET":"POST",headers:{Origin:origin,"Content-Type":"application/json",...headers},body:body===undefined?undefined:JSON.stringify(body)}),e,createExecutionContext());}
+async function call(path:string,body?:unknown,headers:Record<string,string>={}){const ctx=createExecutionContext();const response=await worker.fetch(new Request(origin+path,{method:body===undefined?"GET":"POST",headers:{Origin:origin,"Content-Type":"application/json",...headers},body:body===undefined?undefined:JSON.stringify(body)}),e,ctx);await waitOnExecutionContext(ctx);return response;}
 describe("public redemption routing and isolation",()=>{
   it("routes the public root separately from the admin shell",async()=>{
     expect(await(await call("/")).text()).toBe("/index.html");expect(await(await call("/admin")).text()).toBe("/admin.html");

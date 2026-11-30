@@ -112,7 +112,11 @@ describe("safe request diagnostics",()=>{
   it("exposes short-lived safe diagnostics only to the administrator and releases the code",async()=>{
     const {row,receipt,code}=await attempt();
     const transport=vi.fn(async()=>{throw new Error("private-password private-student private-cookie");});
-    await processEnrollment(e,row.id,vi.fn(async()=>{await new Session(transport as any).at("login_submit").request("https://login.example.edu/iap/doLogin?password=private-password",{method:"POST"});return {} as any;}));
+    const run=vi.fn(async()=>{await new Session(transport as any).at("login_submit").request("https://login.example.edu/iap/doLogin?password=private-password",{method:"POST"});return {} as any;});
+    await processEnrollment(e,row.id,run);
+    let clock=Date.now()+60000;const timer=vi.spyOn(Date,"now").mockImplementation(()=>clock);
+    try{for(let i=0;i<2;i++){clock=(await e.DB.prepare("SELECT next_at FROM enrollment_attempts WHERE id=?").bind(row.id).first<number>("next_at"))!;await processEnrollment(e,row.id,run);}}finally{timer.mockRestore();}
+    expect(run).toHaveBeenCalledTimes(3);
     const rows=await listEnrollments(e) as any[];expect(rows).toHaveLength(1);expect(rows[0].diagnostic).toMatchObject({stage:"login_submit",kind:"transport"});
     expect(JSON.stringify(rows)).not.toMatch(/private-|隐私测试姓名/);expect(JSON.stringify(rows)).not.toContain(code);expect(JSON.stringify(rows)).not.toContain(receipt);
     const stored=await e.DB.prepare("SELECT credentials,identity_key,device_id,error_code FROM enrollment_attempts").first<any>();expect(stored).toEqual({credentials:"",identity_key:null,device_id:"",error_code:"network"});
@@ -166,24 +170,25 @@ describe("safe request diagnostics",()=>{
         const result=await response.json() as {status:string;message:string};statuses.push(result.status);
         expect(result).not.toHaveProperty("diagnostic");expect(JSON.stringify(result)).not.toContain(username);
       }
-      expect(statuses).toEqual(["succeeded","failed","succeeded"]);expect(posted).toEqual(users);expect(cancelled).toBe(1);
+      expect(statuses).toEqual(["succeeded","pending","succeeded"]);expect(posted).toEqual(users);expect(cancelled).toBe(1);
       expect(cookiesAtLoginPage).toEqual([null,null,null]);
       expect(subrequestCookieChecks).toEqual([1,2,3].flatMap(i=>Array(3).fill(`flow=isolated-${i}`)));
-      const failure=await e.DB.prepare("SELECT credentials,account_config,device_id,error_code,diagnostic FROM enrollment_attempts WHERE status='failed'").first<{diagnostic:string}>();
-      expect(failure).toMatchObject({credentials:"",account_config:"",device_id:"",error_code:"timeout"});
+      const failure=await e.DB.prepare("SELECT credentials,account_config,device_id,error_code,diagnostic FROM enrollment_attempts WHERE status='pending'").first<{diagnostic:string}>();
+      expect(failure).toMatchObject({account_config:"",error_code:"timeout"});
+      expect((failure as any).credentials).toMatch(/^v1\./);expect((failure as any).credentials).not.toContain("synthetic-password");
       expect(JSON.parse(failure!.diagnostic)).toMatchObject({stage:"login_submit",kind:"timeout",phase:"body",httpStatus:200,requestIndex:7,receivedBytes:1,timeoutMs:1000});
       expect(failure!.diagnostic).not.toMatch(/student-|synthetic-password|local-ticket|doLogin/);
       const codes=await e.DB.prepare("SELECT status FROM redemption_codes ORDER BY rowid").all<{status:string}>();
-      expect(codes.results.map(code=>code.status)).toEqual(["used","unused","used"]);
-      expect(await e.DB.prepare("SELECT count(*) AS n FROM accounts").first("n")).toBe(2);
+      expect(codes.results.map(code=>code.status)).toEqual(["used","reserved","used"]);
+      expect(await e.DB.prepare("SELECT count(*) AS n FROM accounts WHERE verified=1").first("n")).toBe(2);
       expect(await e.DB.prepare("SELECT count(*) AS n FROM execution_slots WHERE owner IS NOT NULL OR task_id IS NOT NULL").first("n")).toBe(0);
     }finally{transport.mockRestore();}
   });
-  it.each([["timeout","timeout"],["total_timeout","timeout"],["http","upstream"],["body_read","response_read"],["response_processing","protocol"]] as const)("maps %s to a safe public category without retrying login",async(kind,code)=>{
+  it.each([["timeout","timeout"],["total_timeout","timeout"],["http","upstream"],["body_read","response_read"],["response_processing","protocol"]] as const)("maps %s safely while waiting for a later verification attempt",async(kind,code)=>{
     const {row}=await attempt(),run=vi.fn().mockRejectedValue(new EngineError("do not expose this error","error",true,{stage:"captcha_check",kind,httpStatus:kind==="http"?503:undefined}));
     await processEnrollment(e,row.id,run);await processEnrollment(e,row.id,run);expect(run).toHaveBeenCalledTimes(1);
     expect((await e.DB.prepare("SELECT error_code FROM enrollment_attempts").first<any>()).error_code).toBe(code);
-    expect((await e.DB.prepare("SELECT status FROM redemption_codes").first<any>()).status).toBe("unused");
-    expect((await e.DB.prepare("SELECT count(*) AS n FROM accounts").first<any>()).n).toBe(0);
+    expect((await e.DB.prepare("SELECT status FROM redemption_codes").first<any>()).status).toBe("reserved");
+    expect((await e.DB.prepare("SELECT count(*) AS n FROM accounts WHERE verified=1").first<any>()).n).toBe(0);
   });
 });

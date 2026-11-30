@@ -1,8 +1,9 @@
-import { describe,it,expect } from "vitest";
+import { describe,it,expect,vi } from "vitest";
 import { env } from "cloudflare:workers";
 import { reset,applyD1Migrations } from "cloudflare:test";
 import { seal } from "../src/security";
-import {listEnrollments} from "../src/redemption";
+import {listEnrollments,processEnrollment} from "../src/redemption";
+import {identityKey} from "../src/identity";
 import { getAccount } from "../src/storage";
 import type { Env } from "../src/types";
 const e=env as unknown as Env & {TEST_MIGRATIONS:any[]};
@@ -17,7 +18,7 @@ describe("non-destructive administrator upgrade",()=>{
     ]);
     const before=await e.DB.prepare("SELECT * FROM enrollment_attempts").first<any>();
     await applyD1Migrations(e.DB,e.TEST_MIGRATIONS);
-    const after=await e.DB.prepare("SELECT * FROM enrollment_attempts").first<any>();expect(after).toEqual({...before,diagnostic:null});
+    const after=await e.DB.prepare("SELECT * FROM enrollment_attempts").first<any>();expect(after).toEqual({...before,diagnostic:null,pending_account:0,attempts:0,max_attempts:3,next_at:0,report_pending:0,notified:0,notification_payload:"",notification_result:null,report_owner:null,report_lease:0});
     expect((await listEnrollments(e) as any[])[0].diagnostic).toBeNull();
   });
   it("preserves old code digests, durations and in-flight serial jobs while adding defaults",async()=>{
@@ -62,6 +63,23 @@ describe("non-destructive administrator upgrade",()=>{
     await e.DB.prepare("INSERT INTO sign_log(ts,kind,result,detail) VALUES(1,'历史','执行异常','旧详情')").run();
     const before=await e.DB.prepare("SELECT * FROM sign_log").first<any>();
     await applyD1Migrations(e.DB,e.TEST_MIGRATIONS);expect(await e.DB.prepare("SELECT * FROM sign_log").first()).toEqual({...before,diagnostic:null});
+  });
+  it("adds extension operation receipts without changing existing account deadlines",async()=>{
+    await reset();await applyD1Migrations(e.DB,e.TEST_MIGRATIONS.slice(0,10));
+    await e.DB.prepare("INSERT INTO accounts(name,config,device_id,created_at,authorization_until,paused) VALUES('existing','encrypted-original','fixed',1,123456789,1)").run();
+    const before=await e.DB.prepare("SELECT * FROM accounts").first();await applyD1Migrations(e.DB,e.TEST_MIGRATIONS);
+    expect(await e.DB.prepare("SELECT * FROM accounts").first()).toEqual({...before,verified:1});expect(await e.DB.prepare("SELECT count(*) FROM account_operations").first("count(*)")).toBe(0);
+  });
+  it.each(["pending","ready"])("continues actual pre-upgrade %s enrollments without changing device or replaying ready login",async status=>{
+    await reset();await applyD1Migrations(e.DB,e.TEST_MIGRATIONS.slice(0,11));const now=Date.now(),user={schoolName:"模拟学校",username:"legacy-student",password:"synthetic-password",type:2,lon:120,lat:30,address:"位置",abnormalReason:"",notifyKey:""},name="legacy-account",device="legacy-device";
+    await e.DB.prepare("INSERT INTO redemption_batches(id,note,school_name,task_type,longitude,latitude,address,duration_seconds,created_at) VALUES('b','','模拟学校',2,120,30,'位置',86400,?)").bind(now).run();
+    await e.DB.prepare("INSERT INTO redemption_codes(id,batch_id,code_hash,suffix,status,attempt_id,reserved_until) VALUES('c','b','digest','123456','reserved','e',?)").bind(now+600000).run();
+    await e.DB.prepare("INSERT INTO enrollment_attempts(id,code_id,receipt_hash,request_hash,identity_key,status,credentials,account_name,account_config,device_id,created_at,expires_at) VALUES('e','c','receipt','request',?,?,?,?,?,?,?,?)")
+      .bind(identityKey(e,user.schoolName,user.username),status,status==="pending"?await seal({username:user.username,password:user.password},e.ENCRYPTION_KEY,"enrollment:e"):"",status==="ready"?name:null,status==="ready"?await seal(user,e.ENCRYPTION_KEY,"account:"+name):"",device,now,now+600000).run();
+    await applyD1Migrations(e.DB,e.TEST_MIGRATIONS);const login=vi.fn().mockResolvedValue({});await processEnrollment(e,"e",login);
+    expect(login).toHaveBeenCalledTimes(status==="ready"?0:1);expect(await e.DB.prepare("SELECT status FROM enrollment_attempts WHERE id='e'").first("status")).toBe("succeeded");
+    const account=await e.DB.prepare("SELECT verified,device_id,authorization_until,authorization_from FROM accounts").first<any>();expect(account).toMatchObject({verified:1,device_id:device});expect(account.authorization_until-account.authorization_from).toBe(86400000);
+    expect(await e.DB.prepare("SELECT status FROM redemption_codes WHERE id='c'").first("status")).toBe("used");
   });
   it("preserves old encrypted accounts, device IDs, plans and logs",async()=>{
     await reset();await applyD1Migrations(e.DB,e.TEST_MIGRATIONS.slice(0,3));

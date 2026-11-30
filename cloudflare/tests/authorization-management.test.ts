@@ -68,18 +68,19 @@ describe("authorization code management and opt-in notifications",()=>{
     const response=await worker.fetch(request(headers),e,createExecutionContext());expect(response.status).toBe(200);expect(response.headers.get("Cache-Control")).toBe("no-store");
     expect((await response.json() as any).quantity).toBe(3);
   });
-  it("keeps opt-in SendKey encrypted and sends only when a later sign job finishes",async()=>{
+  it("keeps opt-in SendKey encrypted and sends one enrollment result followed by sign results",async()=>{
     const batch=await createCodeBatch(e,preset) as any;
     const before=await start(batch.codes[0],{notifyEnabled:true,sendKey:key,priority:100,notifyOption:{method:2,rcvOption:"https://evil.example"}});
     expect(before.row.credentials).not.toContain(key);
     const mock=vi.spyOn(globalThis,"fetch").mockResolvedValue(Response.json({code:0}));
     try{
-      await processEnrollment(e,before.row.id,vi.fn().mockResolvedValue({}));expect(mock).not.toHaveBeenCalled();
+      await processEnrollment(e,before.row.id,vi.fn().mockResolvedValue({}));expect(mock).toHaveBeenCalledTimes(1);
+      expect(new URLSearchParams(String(mock.mock.calls[0][1]?.body)).get("title")).toContain("授权成功");mock.mockClear();
       const row=await e.DB.prepare("SELECT * FROM accounts").first<any>(),stored=await getAccount(e,row.name);expect(stored.account.notifyOption).toEqual({method:2,rcvOption:key});expect(row.priority).toBe(0);expect(row.config).not.toContain(key);
       const status=await enrollmentStatus(e,before.receipt) as any;expect(status.notifyEnabled).toBe(true);expect(JSON.stringify(status)).not.toContain(key);
       const [id]=await enqueue(e,[row.name],"submit");await processJob(e,id,vi.fn().mockResolvedValue({status:"success",message:"ok"}));expect(mock).toHaveBeenCalledTimes(1);expect(String(mock.mock.calls[0][0])).toBe(`https://sctapi.ftqq.com/${key}.send`);
       expect(JSON.stringify(await e.DB.prepare("SELECT * FROM sign_log").all())).not.toContain(key);
-      await e.DB.prepare("UPDATE accounts SET authorization_until=? WHERE name=?").bind(Date.now()-1,row.name).run();await cleanupExpiredAccounts(e);
+      await e.DB.prepare("UPDATE accounts SET authorization_until=? WHERE name=?").bind(Date.now()-7*86400000-1,row.name).run();await cleanupExpiredAccounts(e);
       expect((await e.DB.prepare("SELECT count(*) AS n FROM accounts").first<any>()).n).toBe(0);expect((await e.DB.prepare("SELECT status FROM redemption_codes WHERE id=?").bind(before.row.code_id).first<any>()).status).toBe("used");
     }finally{mock.mockRestore();}
   });
@@ -88,7 +89,8 @@ describe("authorization code management and opt-in notifications",()=>{
     for(const sendKey of ["", "https://evil.example/path","SCTbad\nkey","sctp123tabc","SCT/invalid"]){await expect(start(batch.codes[0],{notifyEnabled:true,sendKey})).rejects.toThrow("SendKey");}
     const first=await start(batch.codes[0],{notifyEnabled:true,sendKey:key});
     await expect(start(batch.codes[0],{receipt:first.receipt,notifyEnabled:true,sendKey:key+"x"})).rejects.toThrow("当前操作已提交");
-    await processEnrollment(e,first.row.id,vi.fn().mockRejectedValue(new Error("private")));
+    const transport=vi.spyOn(globalThis,"fetch").mockResolvedValue(Response.json({code:0}));
+    try{await processEnrollment(e,first.row.id,vi.fn().mockRejectedValue(new Error("private")));expect(transport).toHaveBeenCalledTimes(1);}finally{transport.mockRestore();}
     expect((await e.DB.prepare("SELECT credentials FROM enrollment_attempts WHERE id=?").bind(first.row.id).first<any>()).credentials).toBe("");
     const disabled=await activate(batch.codes[1],{username:"disabled",notifyEnabled:false,sendKey:"https://ignored.example"});expect((await getAccount(e,disabled.account.name)).account.notifyOption).toEqual({method:0,rcvOption:""});
   });

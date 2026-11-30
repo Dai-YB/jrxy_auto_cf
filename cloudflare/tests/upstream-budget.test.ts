@@ -62,16 +62,17 @@ describe("bounded sixty-second upstream budget",()=>{
     const run=vi.fn(async()=>{const slot=await e.DB.prepare("SELECT lease_until FROM execution_slots WHERE task_id=?").bind(id).first<{lease_until:number}>();expect(slot!.lease_until-started).toBeGreaterThanOrEqual(360000);return{status:"success",message:"login ok"} as const;});
     await processJob(e,id,run);expect(run.mock.calls[0][3]).toMatchObject({httpTimeoutMs:60000,runTimeoutMs:300000});
   });
-  it("passes the 60-second budget to enrollment login without changing the ten-minute receipt",async()=>{
+  it("passes the 60-second budget to enrollment login with a bounded one-hour retry window",async()=>{
     const codes=await createCodeBatch(e,{quantity:1,schoolName:account.schoolName,type:2,lon:120,lat:30,address:"合成位置"}) as any,path="/api/public/redemption/start";
     const response=await publicRedemption(new Request("https://manager.example"+path,{method:"POST",headers:{Origin:"https://manager.example","Content-Type":"application/json"},body:JSON.stringify({code:codes.codes[0],displayName:"模拟",username:"sample-enrollment",password:"synthetic-password",receipt:"r".repeat(43),consent:true})}),e,path);expect(response.status).toBe(202);
-    const attempt=await e.DB.prepare("SELECT id,created_at,expires_at FROM enrollment_attempts").first<any>();expect(attempt.expires_at-attempt.created_at).toBe(600000);
+    const attempt=await e.DB.prepare("SELECT id,created_at,expires_at FROM enrollment_attempts").first<any>();expect(attempt.expires_at-attempt.created_at).toBe(3600000);
     let observed=0;
     const transport=vi.spyOn(globalThis,"fetch").mockImplementation(async(_url,init)=>new Promise<Response>((_resolve,reject)=>{init!.signal!.addEventListener("abort",()=>reject(new Error("synthetic aborted")),{once:true});}));
     try{await processEnrollment(e,attempt.id,async(_a,session)=>{
       vi.useFakeTimers();try{const error=await settle(session!.at("login_submit").request("https://login.example.edu/submit",{method:"POST"}).catch(value=>value),60001);observed=error.diagnostic.timeoutMs;throw error;}finally{vi.useRealTimers();}
     });expect(observed).toBe(60000);}finally{transport.mockRestore();}
-    expect(await e.DB.prepare("SELECT status FROM enrollment_attempts").first("status")).toBe("failed");
+    expect(await e.DB.prepare("SELECT status FROM enrollment_attempts").first("status")).toBe("pending");
+    expect(await e.DB.prepare("SELECT verified FROM accounts").first("verified")).toBe(0);
   });
   it("keeps dynamic-key and signing submit limits at 20 seconds",async()=>{
     const keySession={json:vi.fn().mockRejectedValue(new EngineError("synthetic","error",true))} as any;

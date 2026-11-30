@@ -34,7 +34,8 @@ describe("one-time redemption enrollment",()=>{
   });
   it("does not activate before verified and ignores user overrides of batch preset and notifications",async()=>{
     const batch=await createCodeBatch(e,preset) as any;const {row,token}=await start(batch.codes[0],receipt(),{schoolName:"tampered",type:1,lon:0,address:"wrong",notifyOption:{method:2,rcvOption:"SCTwrong"}});
-    expect((await e.DB.prepare("SELECT count(*) AS n FROM accounts").first<any>()).n).toBe(0);
+    expect((await e.DB.prepare("SELECT count(*) AS n FROM accounts WHERE verified=1").first<any>()).n).toBe(0);
+    expect((await e.DB.prepare("SELECT count(*) AS n FROM accounts WHERE verified=0").first<any>()).n).toBe(1);
     expect((await e.DB.prepare("SELECT enabled FROM schedule").first<any>()).enabled).toBe(0);
     expect(row.credentials).not.toContain("private-password");expect(e.JOBS.send).toHaveBeenCalledWith({kind:"enrollment",id:row.id});
     expect(row.credentials).not.toContain("模拟同学");
@@ -97,7 +98,12 @@ describe("one-time redemption enrollment",()=>{
   });
   it.each([new EngineError("用户名密码错误"),new EngineError("验证码","captcha"),new EngineError("timeout","error",true)])("failed login does not consume the code or keep passwords",async(error)=>{
     const batch=await createCodeBatch(e,preset) as any;const {row,token}=await start(batch.codes[0]);
-    await processEnrollment(e,row.id,vi.fn().mockRejectedValue(error));
+    const login=vi.fn().mockRejectedValue(error);await processEnrollment(e,row.id,login);
+    if(error.retryable){
+      const state=await e.DB.prepare("SELECT next_at FROM enrollment_attempts WHERE id=?").bind(row.id).first<any>();let clock=state.next_at;const time=vi.spyOn(Date,"now").mockImplementation(()=>clock);
+      try{for(let retry=0;retry<2;retry++){await processEnrollment(e,row.id,login);clock=(await e.DB.prepare("SELECT next_at FROM enrollment_attempts WHERE id=?").bind(row.id).first<any>()).next_at;}}finally{time.mockRestore();}
+      expect(login).toHaveBeenCalledTimes(3);
+    }
     expect((await enrollmentStatus(e,token) as any).status).toBe("failed");
     expect((await e.DB.prepare("SELECT status FROM redemption_codes").first<any>()).status).toBe("unused");
     const stored=await e.DB.prepare("SELECT credentials,identity_key,device_id FROM enrollment_attempts").first<any>();expect(stored.credentials).toBe("");expect(stored.identity_key).toBeNull();expect(stored.device_id).toBe("");
@@ -116,11 +122,13 @@ describe("one-time redemption enrollment",()=>{
     expect((await enrollmentStatus(e,token) as any).status).toBe("failed");expect((await e.DB.prepare("SELECT status FROM redemption_codes").first<any>()).status).toBe("revoked");
     expect((await e.DB.prepare("SELECT count(*) AS n FROM accounts").first<any>()).n).toBe(0);
   });
-  it("expired or interrupted reservations are released without automatically repeating login",async()=>{
+  it("interrupted verification waits before retry and eventually releases expired reservations",async()=>{
     const batch=await createCodeBatch(e,preset) as any;const {row}=await start(batch.codes[0]);
-    await e.DB.prepare("UPDATE enrollment_attempts SET status='verifying',lease_until=? WHERE id=?").bind(Date.now()-1,row.id).run();
+    await e.DB.prepare("UPDATE enrollment_attempts SET status='verifying',attempts=1,lease_until=? WHERE id=?").bind(Date.now()-1,row.id).run();
     await cleanupEnrollments(e);
     const login=loggedIn();await processEnrollment(e,row.id,login);expect(login).not.toHaveBeenCalled();
+    expect((await e.DB.prepare("SELECT status FROM redemption_codes").first<any>()).status).toBe("reserved");
+    await e.DB.prepare("UPDATE enrollment_attempts SET expires_at=? WHERE id=?").bind(Date.now()-1,row.id).run();await cleanupEnrollments(e);
     expect((await e.DB.prepare("SELECT status FROM redemption_codes").first<any>()).status).toBe("unused");
   });
   it("enforces expiry before submit and deletes account/device/tasks/logs without reviving the code",async()=>{
@@ -129,6 +137,8 @@ describe("one-time redemption enrollment",()=>{
     const [id]=await enqueue(e,[account.name],"submit");
     await e.DB.prepare("UPDATE accounts SET authorization_until=? WHERE name=?").bind(Date.now()-1,account.name).run();
     const run=vi.fn();await processJob(e,id,run);expect(run).not.toHaveBeenCalled();
+    await cleanupExpiredAccounts(e);expect(await e.DB.prepare("SELECT name FROM accounts WHERE name=?").bind(account.name).first()).not.toBeNull();
+    await e.DB.prepare("UPDATE accounts SET authorization_until=? WHERE name=?").bind(Date.now()-7*86400000-1,account.name).run();
     await cleanupExpiredAccounts(e);
     expect((await e.DB.prepare("SELECT count(*) AS n FROM accounts").first<any>()).n).toBe(0);
     expect((await e.DB.prepare("SELECT count(*) AS n FROM jobs").first<any>()).n).toBe(0);
@@ -144,19 +154,20 @@ describe("one-time redemption enrollment",()=>{
     const path="/api/public/redemption/check";
     await expect(publicRedemption(new Request("https://manager.example"+path,{method:"POST",headers:{Origin:"https://other.example","Content-Type":"application/json"},body:JSON.stringify({code:batch.codes[0]})}),e,path)).rejects.toMatchObject({code:403});
   });
-  it("never overwrites an account created while enrollment login is running",async()=>{
+  it("reserves an identity before login and rejects concurrent administrator duplicates",async()=>{
     const batch=await createCodeBatch(e,preset) as any;const {row,token}=await start(batch.codes[0]);
-    const login=vi.fn(async()=>{await saveAccount(e,"admin-added",{schoolName:preset.schoolName,username:"student",password:"original-pass",deviceId:"unchanged-device",type:2},true);return {} as any;});
-    await processEnrollment(e,row.id,login);
-    expect((await enrollmentStatus(e,token) as any).status).toBe("failed");
-    expect((await getAccount(e,"admin-added")).row.device_id).toBe("unchanged-device");
-    expect((await e.DB.prepare("SELECT status FROM redemption_codes").first<any>()).status).toBe("unused");
+    let duplicateRejected=false;
+    const login=vi.fn(async()=>{try{await saveAccount(e,"admin-added",{schoolName:preset.schoolName,username:"student",password:"original-pass",deviceId:"unchanged-device",type:2},true);}catch{duplicateRejected=true;}return {} as any;});
+    await processEnrollment(e,row.id,login);expect(duplicateRejected).toBe(true);
+    expect((await enrollmentStatus(e,token) as any).status).toBe("succeeded");
+    expect(await e.DB.prepare("SELECT name FROM accounts WHERE name='admin-added'").first()).toBeNull();
+    expect((await e.DB.prepare("SELECT status FROM redemption_codes").first<any>()).status).toBe("used");
   });
   it("expiry during execution cannot submit or recreate deleted personal data",async()=>{
     const batch=await createCodeBatch(e,preset) as any;const {row}=await start(batch.codes[0]);await processEnrollment(e,row.id,loggedIn());
     const account=await e.DB.prepare("SELECT name FROM accounts").first<any>();const [id]=await enqueue(e,[account.name],"submit");
     const run=vi.fn(async(_account,_device,_mode,options)=>{
-      await e.DB.prepare("UPDATE accounts SET authorization_until=? WHERE name=?").bind(Date.now()-1,account.name).run();
+      await e.DB.prepare("UPDATE accounts SET authorization_until=? WHERE name=?").bind(Date.now()-7*86400000-1,account.name).run();
       await cleanupExpiredAccounts(e);
       await expect(options.beforeSubmit({signInstanceWid:"task",signWid:"sign"})).rejects.toMatchObject({status:"expired"});
       return {status:"success",message:"stale result must not be stored"} as const;
@@ -176,7 +187,7 @@ describe("one-time redemption enrollment",()=>{
       e.DB.prepare("INSERT INTO sign_log(ts,account,kind,result,detail,batch_id) VALUES(1,'other','个人','ok','unrelated',?)").bind(job.batch_id),
       e.DB.prepare("INSERT INTO sign_log(ts,kind,result,detail,batch_id) VALUES(1,'汇总','ok','personal summary',?)").bind(job.batch_id),
       e.DB.prepare("UPDATE batches SET summary='personal summary',detail='private detail' WHERE id=?").bind(job.batch_id),
-      e.DB.prepare("UPDATE accounts SET authorization_until=? WHERE name=?").bind(Date.now()-1,account.name)
+      e.DB.prepare("UPDATE accounts SET authorization_until=? WHERE name=?").bind(Date.now()-7*86400000-1,account.name)
     ]);
     await cleanupExpiredAccounts(e);await cleanupExpiredAccounts(e);
     expect((await e.DB.prepare("SELECT count(*) AS n FROM sign_log WHERE detail LIKE '%personal%'").first<any>()).n).toBe(0);
@@ -187,7 +198,8 @@ describe("one-time redemption enrollment",()=>{
     const batch=await createCodeBatch(e,preset) as any;const {row}=await start(batch.codes[0]);
     await e.DB.exec("CREATE TRIGGER reject_code_use BEFORE UPDATE OF status ON redemption_codes WHEN NEW.status='used' BEGIN SELECT RAISE(ABORT,'simulated commit failure'); END;");
     await expect(processEnrollment(e,row.id,loggedIn())).rejects.toThrow();
-    expect((await e.DB.prepare("SELECT count(*) AS n FROM accounts").first<any>()).n).toBe(0);
+    expect((await e.DB.prepare("SELECT count(*) AS n FROM accounts WHERE verified=1").first<any>()).n).toBe(0);
+    expect((await e.DB.prepare("SELECT count(*) AS n FROM accounts WHERE verified=0").first<any>()).n).toBe(1);
     const ready=await e.DB.prepare("SELECT status,device_id FROM enrollment_attempts WHERE id=?").bind(row.id).first<any>();expect(ready.status).toBe("ready");
     expect((await e.DB.prepare("SELECT enabled FROM schedule").first<any>()).enabled).toBe(0);
     await e.DB.exec("DROP TRIGGER reject_code_use;");const login=loggedIn();await processEnrollment(e,row.id,login);expect(login).not.toHaveBeenCalled();

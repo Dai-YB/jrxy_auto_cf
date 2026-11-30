@@ -1,9 +1,12 @@
 import { AppError, type Account, type AccountRow, type Env } from "./types";
+import { createHmac } from "node:crypto";
+import { localTime, settings } from "./config";
+import { syncGate } from "./execution";
 import { seal, unseal } from "./security";
 import { initializeDeviceId } from "./engine/device";
 import { notifyOption } from "./notify";
-import { accountValid, displayName, identityKey } from "./identity";
-import { purgeGrantedAccount } from "./expiry";
+import { accountValid, AUTHORIZATION_RETENTION_MS, displayName, identityKey } from "./identity";
+import { cancelPendingAccount, purgeGrantedAccount, stopExpiredJobStatements } from "./expiry";
 
 export function validName(name: string): boolean { return /^[A-Za-z0-9\u4e00-\u9fa5][A-Za-z0-9_.\-\u4e00-\u9fa5]{0,31}$/.test(name); }
 function text(body: Record<string, unknown>, key: string, old: string, max: number, trim = true): string {
@@ -66,11 +69,54 @@ export function accountPriority(value:unknown):number {
   if(typeof n!=="number"||!Number.isInteger(n)||n<0||n>100)throw new AppError("签到权重必须为0～100的整数，数值越大越优先");
   return n;
 }
+export function selectedAccountNames(value:unknown):string[] {
+  if(!Array.isArray(value)||value.length<1||value.length>100||value.some(name=>typeof name!=="string"||!validName(name)))throw new AppError("请选择1～100个有效账号");
+  return [...new Set(value)].sort();
+}
+export async function extendAuthorizations(env:Env,body:Record<string,unknown>):Promise<Record<string,unknown>> {
+  const names=selectedAccountNames(body.names),value=body.durationValue,unit=body.durationUnit,id=body.requestId;
+  if(typeof value!=="number"||!Number.isSafeInteger(value)||value<1||typeof unit!=="string"||!["hours","days"].includes(unit))throw new AppError("延期时长必须为正整数小时或天");
+  const delta=value*(unit==="days"?86400000:3600000);
+  if(delta>365*86400000)throw new AppError("每次延期最长365天");
+  if(typeof id!=="string"||!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(id))throw new AppError("延期请求标识无效，请刷新后重试");
+  const input=JSON.stringify(names),now=Date.now(),cutoff=now-AUTHORIZATION_RETENTION_MS,owner=crypto.randomUUID();
+  const requestHash=createHmac("sha256",env.ENCRYPTION_KEY).update(JSON.stringify(["extend-authorization",names,delta])).digest("hex");
+  const owns=`EXISTS(SELECT 1 FROM account_operations WHERE id=? AND owner=?)`;
+  const selected=`a.name IN(SELECT value FROM json_each(?)) AND a.deleted=0 AND a.verified=1 AND a.grant_code_id IS NOT NULL AND a.authorization_until>? AND a.authorization_until+?>? AND a.authorization_until+?<=8640000000000000
+    AND EXISTS(SELECT 1 FROM redemption_codes c WHERE c.id=a.grant_code_id AND c.status='used')`;
+  const eligibleValues=[input,cutoff,delta,now,delta];
+  const rows=await env.DB.batch([
+    env.DB.prepare("INSERT OR IGNORE INTO account_operations(id,request_hash,owner,created_at) VALUES(?,?,?,?)").bind(id,requestHash,owner,now),
+    env.DB.prepare(`UPDATE account_operations SET result=(SELECT json_object('updated',coalesce(sum(reason='ok'),0),'skipped',count(*)-coalesce(sum(reason='ok'),0),
+      'reasons',json_object('unlimited',coalesce(sum(reason='unlimited'),0),'unavailable',coalesce(sum(reason='unavailable'),0),'retentionExpired',coalesce(sum(reason='retentionExpired'),0),'insufficient',coalesce(sum(reason='insufficient'),0)))
+      FROM (SELECT CASE WHEN a.name IS NULL OR a.deleted!=0 OR a.verified=0 THEN 'unavailable' WHEN a.grant_code_id IS NULL OR a.authorization_until IS NULL THEN 'unlimited'
+        WHEN c.status IS NOT 'used' THEN 'unavailable' WHEN a.authorization_until<=? THEN 'retentionExpired'
+        WHEN a.authorization_until+?<=? OR a.authorization_until+?>8640000000000000 THEN 'insufficient' ELSE 'ok' END AS reason
+        FROM json_each(?) n LEFT JOIN accounts a ON a.name=n.value LEFT JOIN redemption_codes c ON c.id=a.grant_code_id)) WHERE id=? AND owner=?`)
+      .bind(cutoff,delta,now,delta,input,id,owner),
+    ...stopExpiredJobStatements(env,now,`${selected} AND ${owns}`,[...eligibleValues,id,owner]),
+    env.DB.prepare(`UPDATE redemption_codes SET authorization_until=(SELECT a.authorization_until+? FROM accounts a WHERE a.grant_code_id=redemption_codes.id)
+      WHERE id IN(SELECT a.grant_code_id FROM accounts a WHERE ${selected}) AND ${owns}`).bind(delta,...eligibleValues,id,owner),
+    env.DB.prepare(`UPDATE enrollment_attempts SET authorization_until=(SELECT a.authorization_until+? FROM accounts a WHERE a.name=account_name)
+      WHERE status='succeeded' AND account_name IN(SELECT a.name FROM accounts a WHERE ${selected}) AND ${owns}`).bind(delta,...eligibleValues,id,owner),
+    env.DB.prepare(`INSERT INTO sign_log(ts,account,kind,result,detail) SELECT ?,a.name,'授权延期','授权已延长',? FROM accounts a WHERE ${selected} AND ${owns}`)
+      .bind(now,`在各自原截止时间后增加${value}${unit==="days"?"天":"小时"}；不立即签到，暂停状态不变`,...eligibleValues,id,owner),
+    env.DB.prepare(`UPDATE accounts AS a SET authorization_until=authorization_until+?,
+      pause_version=pause_version+CASE WHEN authorization_until<=? THEN 1 ELSE 0 END,
+      resume_after=CASE WHEN authorization_until<=? THEN ? ELSE resume_after END
+      WHERE ${selected} AND ${owns} RETURNING name,authorization_until`).bind(delta,now,now,now,...eligibleValues,id,owner),
+    env.DB.prepare("UPDATE account_operations SET owner=NULL WHERE id=? AND owner=?").bind(id,owner),
+    env.DB.prepare("SELECT request_hash,result FROM account_operations WHERE id=?").bind(id)
+  ]);
+  const operation=rows[rows.length-1].results[0] as unknown as {request_hash:string;result:string};
+  if(operation.request_hash!==requestHash)throw new AppError("同一延期请求不能修改账号或时长，请重新确认",409);
+  await syncGate(env);return JSON.parse(operation.result);
+}
 export async function setPriorities(env:Env,body:Record<string,unknown>):Promise<{updated:number}> {
   const names=body.names,priority=accountPriority(body.priority);
   if(!Array.isArray(names)||names.length<1||names.length>100||names.some(name=>typeof name!=="string"||!validName(name)))throw new AppError("请选择1～100个有效账号");
   const rows=await env.DB.batch([
-    env.DB.prepare(`UPDATE accounts SET priority=? WHERE name IN(SELECT value FROM json_each(?)) AND deleted=0 AND (authorization_until IS NULL OR authorization_until>?) RETURNING name`)
+    env.DB.prepare(`UPDATE accounts SET priority=? WHERE name IN(SELECT value FROM json_each(?)) AND deleted=0 AND verified=1 AND (authorization_until IS NULL OR authorization_until>?) RETURNING name`)
       .bind(priority,JSON.stringify([...new Set(names)]),Date.now()),
     env.DB.prepare("INSERT INTO sign_log(ts,kind,result,detail) VALUES(?,'账号权重','优先级已更新',?)").bind(Date.now(),`权重${priority}，仅影响新建批次`)
   ]);
@@ -79,25 +125,38 @@ export async function setPriorities(env:Env,body:Record<string,unknown>):Promise
 export async function getAccount(env: Env, name: string): Promise<{ row: AccountRow; account: Account }> {
   const row = await env.DB.prepare("SELECT * FROM accounts WHERE name=? AND deleted=0").bind(name).first<AccountRow>();
   if (!row) throw new AppError("账号不存在", 404);
+  if(row.verified===0)throw new AppError("账号正在后台验证，验证通过后才能执行",409);
   if (!accountValid(row)) throw new AppError("账号授权已到期",410);
   return { row, account: await unseal<Account>(row.config, env.ENCRYPTION_KEY, `account:${name}`) };
 }
 export function publicAccount(row: AccountRow, account: Account): Record<string, unknown> {
   const { password, notifyKey, notifyOption: hiddenNotify, ...rest } = account;
-  const option = notifyOption(account);
+  const option = notifyOption(account),now=Date.now(),expired=row.verified!==0&&!accountValid(row,now);
+  const cleanupAt=row.grant_code_id&&row.authorization_until!=null?row.authorization_until+AUTHORIZATION_RETENTION_MS:null;
   return { ...rest, name: row.name, deviceId: row.device_id, device_id: row.device_id,
-    school: account.schoolName, priority:row.priority??0, paused:Boolean(row.paused), authorization_until:row.authorization_until ?? null, source:row.grant_code_id?"redemption":"admin", username_set: Boolean(account.username), password_set: Boolean(password),
+    school: account.schoolName, priority:row.priority??0, paused:Boolean(row.paused),verified:row.verified!==0,expired,renewable:row.verified!==0&&cleanupAt!==null&&cleanupAt>now,cleanup_at:cleanupAt,
+    authorization_until:row.authorization_until ?? null,source:row.grant_code_id?"redemption":"admin",username_set:Boolean(account.username),password_set:Boolean(password),
     notify_set: Boolean(option.rcvOption), notify_method: option.method, notify_rcv: option.rcvOption };
 }
 export async function listAccounts(env: Env): Promise<Record<string, unknown>[]> {
-  const rows = await env.DB.prepare("SELECT * FROM accounts WHERE deleted=0 AND (authorization_until IS NULL OR authorization_until>?) ORDER BY name").bind(Date.now()).all<AccountRow>();
-  return Promise.all(rows.results.map(async row => publicAccount(row, await unseal<Account>(row.config, env.ENCRYPTION_KEY, `account:${row.name}`))));
+  const now=Date.now(),timezone=settings(env).timezone;
+  const rows = await env.DB.prepare(`SELECT a.*,e.status AS verification_status,e.attempts AS verification_attempts,e.max_attempts AS verification_max_attempts,e.next_at AS verification_next_at,e.error_code AS verification_error
+    FROM accounts a LEFT JOIN enrollment_attempts e ON a.verified=0 AND e.account_name=a.name AND e.status IN('pending','verifying','ready')
+    WHERE a.deleted=0 AND (a.authorization_until IS NULL OR a.authorization_until>? OR (a.grant_code_id IS NOT NULL AND a.authorization_until>?)) ORDER BY a.name`)
+    .bind(now,now-AUTHORIZATION_RETENTION_MS).all<AccountRow&{verification_status:string|null;verification_attempts:number|null;verification_max_attempts:number|null;verification_next_at:number|null;verification_error:string|null}>();
+  return Promise.all(rows.results.map(async row => ({...publicAccount(row,await unseal<Account>(row.config,env.ENCRYPTION_KEY,`account:${row.name}`)),
+    verification_status:row.verification_status,verification_attempts:row.verification_attempts,verification_max_attempts:row.verification_max_attempts,
+    verification_next_at:row.verification_next_at,verification_error:row.verification_error,
+    expiryText:row.authorization_until==null?null:localTime(row.authorization_until,timezone),
+    cleanupText:row.grant_code_id&&row.authorization_until!=null?localTime(row.authorization_until+AUTHORIZATION_RETENTION_MS,timezone):null,
+    timezone:`UTC${timezone>=0?"+":""}${timezone}`})));
 }
 export async function saveAccount(env: Env, name: string, body: Record<string, unknown>, create: boolean): Promise<Record<string, unknown>> {
   if (!validName(name)) throw new AppError("账号名需为1~32位中英文、数字、下划线、点或短横线，首位不能是符号");
   const old = await env.DB.prepare("SELECT * FROM accounts WHERE name=?").bind(name).first<AccountRow>();
   if (create && old && !old.deleted) throw new AppError("账号名已存在", 409);
   if (!create && (!old || old.deleted)) throw new AppError("账号不存在", 404);
+  if(old?.verified===0)throw new AppError("账号正在后台验证，请等待结果或取消后重新授权",409);
   const oldConfig = old && !old.deleted ? await unseal<Account>(old.config, env.ENCRYPTION_KEY, `account:${name}`) : undefined;
   const account = buildAccount(body, oldConfig);
   const priority="priority" in body?accountPriority(body.priority):old?.priority??0;
@@ -107,8 +166,8 @@ export async function saveAccount(env: Env, name: string, body: Record<string, u
   if(old?.submission_checkpoint&&oldConfig&&(account.schoolName!==oldConfig.schoolName||account.username!==oldConfig.username||account.type!==oldConfig.type))
     throw new AppError("该账号仍有提交待确认，不能更换学校、身份或任务类型；请先核实原任务",409);
   const identity = identityKey(env,account.schoolName,account.username);
-  const duplicate = await env.DB.prepare("SELECT name FROM accounts WHERE identity_key=? AND name!=? AND deleted=0 AND (authorization_until IS NULL OR authorization_until>?) LIMIT 1")
-    .bind(identity,name,Date.now()).first();
+  const duplicate = await env.DB.prepare("SELECT name FROM accounts WHERE identity_key=? AND name!=? AND deleted=0 LIMIT 1")
+    .bind(identity,name).first();
   if(duplicate)throw new AppError("该学校账号已配置，不能重复添加",409);
   const device = text(body, "deviceId", "", 128);
   const prior = !old && !device ? await env.DB.prepare("SELECT device_id FROM accounts WHERE identity_key=? AND deleted=1 AND grant_code_id IS NULL ORDER BY created_at DESC LIMIT 1")
@@ -131,34 +190,49 @@ export async function saveAccount(env: Env, name: string, body: Record<string, u
   return publicAccount({ ...old,name, device_id: deviceId,priority,paused:old?.paused ?? 0 } as AccountRow, account);
 }
 export async function deleteAccount(env: Env, name: string): Promise<void> {
-  const granted=await env.DB.prepare("SELECT grant_code_id FROM accounts WHERE name=? AND deleted=0").bind(name).first<{grant_code_id:string|null}>();
+  const granted=await env.DB.prepare("SELECT grant_code_id,verified FROM accounts WHERE name=? AND deleted=0").bind(name).first<{grant_code_id:string|null;verified:number}>();
+  if(granted?.verified===0){if(!await cancelPendingAccount(env,name))throw new AppError("账号状态已变化，请刷新后重试",409);return;}
   if(granted?.grant_code_id){await purgeGrantedAccount(env,name);return;}
   const row = await env.DB.prepare(`UPDATE accounts SET deleted=1,config='',submission_checkpoint=NULL WHERE name=? AND deleted=0
     AND NOT EXISTS(SELECT 1 FROM jobs WHERE account=? AND (status!='done' OR report_pending=1)) RETURNING name`).bind(name, name).first();
   if (!row) throw new AppError("账号不存在或仍有待执行任务", 409);
   await saveLog(env, name, "账号管理", "账号已删除", "已清除账号凭据，仅保留名称与设备绑定供重新接入");
 }
-export async function setPaused(env: Env, name: string, paused: boolean): Promise<{paused:boolean;inFlight:boolean}> {
-  await getAccount(env,name);
-  const now=Date.now();
+export async function setPausedBatch(env:Env,body:Record<string,unknown>):Promise<{updated:number;unchanged:number;skipped:number;inFlight:number;reasons:{expired:number;unavailable:number;unverified:number}}> {
+  const names=selectedAccountNames(body.names),paused=body.paused;
+  if(typeof paused!=="boolean")throw new AppError("请提供 paused 布尔值");
+  const now=Date.now(),input=JSON.stringify(names),flag=paused?1:0;
+  const eligible="name IN(SELECT value FROM json_each(?)) AND deleted=0 AND verified=1 AND (authorization_until IS NULL OR authorization_until>?)";
+  const cancel=`account IN(SELECT name FROM accounts WHERE ${eligible} AND paused=1) AND mode='submit' AND status='pending' AND checkpoint IS NULL AND report_pending=0`;
   const result=JSON.stringify({status:"paused",message:"账号已暂停，本次签到已跳过；恢复后不会补跑"});
   const rows=await env.DB.batch([
-    env.DB.prepare(`UPDATE accounts SET paused=?,pause_version=pause_version+CASE WHEN paused!=? THEN 1 ELSE 0 END,
-      resume_after=CASE WHEN paused=1 AND ?=0 THEN ? ELSE resume_after END WHERE name=? AND deleted=0 RETURNING name`)
-      .bind(paused?1:0,paused?1:0,paused?1:0,now,name),
-    env.DB.prepare(`INSERT INTO sign_log(ts,account,kind,result,detail) SELECT ?,account,'账号暂停','签到已跳过','暂停时取消尚未提交的签到任务'
-      FROM jobs WHERE account=? AND mode='submit' AND status='pending' AND checkpoint IS NULL AND report_pending=0
-      AND EXISTS(SELECT 1 FROM accounts WHERE name=? AND paused=1 AND deleted=0)`)
-      .bind(now,name,name),
-    env.DB.prepare(`UPDATE jobs SET status='done',result=?,finished_at=?,dispatched_at=0 WHERE account=? AND mode='submit'
-      AND status='pending' AND checkpoint IS NULL AND report_pending=0
-      AND EXISTS(SELECT 1 FROM accounts WHERE name=? AND paused=1 AND deleted=0)`).bind(result,now,name,name),
-    env.DB.prepare(`INSERT INTO sign_log(ts,account,kind,result,detail) SELECT ?,name,'账号管理',?,? FROM accounts WHERE name=? AND deleted=0`)
-      .bind(now,paused?"账号已暂停":"账号已恢复",paused?"暂停签到提交，保留账号和设备绑定":"仅允许新任务，不补跑暂停期间签到",name),
-    env.DB.prepare(`SELECT id FROM jobs WHERE account=? AND mode='submit' AND status!='done' AND checkpoint IS NOT NULL LIMIT 1`).bind(name)
+    env.DB.prepare(`SELECT n.value,a.name,a.deleted,a.verified,a.paused,a.authorization_until FROM json_each(?) n LEFT JOIN accounts a ON a.name=n.value`).bind(input),
+    env.DB.prepare(`INSERT INTO sign_log(ts,account,kind,result,detail) SELECT ?,name,'账号管理',?,? FROM accounts WHERE ${eligible} AND paused!=?`)
+      .bind(now,paused?"账号已暂停":"账号已恢复",paused?"暂停签到提交，保留账号和设备绑定":"仅允许新任务，不补跑暂停期间签到",input,now,flag),
+    env.DB.prepare(`UPDATE accounts SET paused=?,pause_version=pause_version+1,resume_after=CASE WHEN ?=0 THEN ? ELSE resume_after END
+      WHERE ${eligible} AND paused!=? RETURNING name`).bind(flag,flag,now,input,now,flag),
+    env.DB.prepare(`INSERT INTO sign_log(ts,account,kind,result,detail) SELECT ?,account,'账号暂停','签到已跳过','暂停时取消尚未提交的签到任务' FROM jobs WHERE ${cancel}`).bind(now,input,now),
+    env.DB.prepare(`UPDATE jobs SET status='done',result=?,finished_at=?,dispatched_at=0 WHERE ${cancel}`).bind(result,now,input,now),
+    env.DB.prepare(`UPDATE execution_slots SET kind=NULL,task_id=NULL,owner=NULL,lease_until=0,delivery_token=NULL WHERE kind='job' AND owner IS NULL
+      AND task_id IN(SELECT id FROM jobs WHERE account IN(SELECT value FROM json_each(?)) AND status='done' AND report_pending=0)`).bind(input),
+    env.DB.prepare(`SELECT count(DISTINCT account) AS n FROM jobs WHERE account IN(SELECT name FROM accounts WHERE ${eligible})
+      AND mode='submit' AND status!='done' AND checkpoint IS NOT NULL`).bind(input,now)
   ]);
-  if(!rows[0].results.length)throw new AppError("账号不存在",404);
-  return {paused,inFlight:rows[4].results.length>0};
+  const reasons={expired:0,unavailable:0,unverified:0};let unchanged=0;
+  for(const row of rows[0].results as unknown as Array<{name:string|null;deleted:number;verified:number;paused:number;authorization_until:number|null}>){
+    if(!row.name||row.deleted)reasons.unavailable++;
+    else if(row.verified===0)reasons.unverified++;
+    else if(!accountValid(row,now))reasons.expired++;
+    else if(row.paused===flag)unchanged++;
+  }
+  if(rows[5].meta.changes)await syncGate(env);
+  return {updated:rows[2].results.length,unchanged,skipped:reasons.expired+reasons.unavailable+reasons.unverified,inFlight:Number((rows[6].results[0] as {n:number}).n),reasons};
+}
+export async function setPaused(env: Env, name: string, paused: boolean): Promise<{paused:boolean;inFlight:boolean}> {
+  await getAccount(env,name);
+  const result=await setPausedBatch(env,{names:[name],paused});
+  if(result.skipped)throw new AppError("账号已到期或不存在",410);
+  return {paused,inFlight:result.inFlight>0};
 }
 export async function saveLog(env: Env, account: string | null, kind: string, result: string, detail: string): Promise<void> {
   const now=Date.now();

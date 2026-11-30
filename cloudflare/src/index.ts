@@ -1,12 +1,13 @@
 import { AppError, type Env, type Mode } from "./types";
 import { readJson } from "./security";
 import { authorize, signIn, signOut, rateLimit } from "./auth";
-import { deleteAccount, getAccount, listAccounts, publicAccount, saveAccount, saveLog, setPaused, setPriorities } from "./storage";
+import { deleteAccount, getAccount, listAccounts, publicAccount, saveAccount, saveLog, setPaused, setPausedBatch, setPriorities, extendAuthorizations } from "./storage";
 import { notifyOption, sendNotify } from "./notify";
 import { admitJobs, dispatch, jobView, processJob } from "./jobs";
 import { localTime, scheduleView, tick, updateSchedule } from "./scheduler";
 import { extractDeviceId } from "./engine/device";
 import { settings } from "./config";
+import { AUTHORIZATION_RETENTION_MS } from "./identity";
 import { safeExecutionReport } from "./diagnostics";
 import { executionView, updateExecution } from "./execution";
 import { createCodeBatch, listCodeBatches, listEnrollments, copyCodes, revokeCodes, revokeCode, publicRedemption, processEnrollment, dispatchEnrollments } from "./redemption";
@@ -18,7 +19,7 @@ async function api(request: Request, env: Env, ctx: ExecutionContext): Promise<R
   const url = new URL(request.url);
   const path = url.pathname;
   const method = request.method;
-  if(method==="POST" && ["/api/public/redemption/check","/api/public/redemption/start","/api/public/redemption/status"].includes(path))return publicRedemption(request,env,path);
+  if(method==="POST" && ["/api/public/redemption/check","/api/public/redemption/start","/api/public/redemption/status"].includes(path))return publicRedemption(request,env,path,ctx);
   if(path==="/api/auth/login" && method==="POST")return signIn(request,env);
   if(path==="/api/auth/logout" && method==="POST")return signOut(request,env);
   const identity=await authorize(request,env);
@@ -26,6 +27,10 @@ async function api(request: Request, env: Env, ctx: ExecutionContext): Promise<R
   if(path==="/api/execution"&&method==="GET")return json(await executionView(env));
   if(path==="/api/execution"&&method==="POST"){const result=await updateExecution(env,await readJson(request));ctx.waitUntil(dispatch(env));return json(result);}
   if(path==="/api/accounts/priority/batch"&&method==="POST")return json(await setPriorities(env,await readJson(request)));
+  if(path==="/api/accounts/authorization/extend"&&method==="POST")return json(await extendAuthorizations(env,await readJson(request)));
+  if(path==="/api/accounts/pause/batch"&&method==="POST"){
+    const result=await setPausedBatch(env,await readJson(request));ctx.waitUntil(dispatch(env));return json(result);
+  }
   if(path==="/api/redemption/batches" && method==="GET")return json(await listCodeBatches(env,url.searchParams.get("cursor")));
   const codeAction=/^\/api\/redemption\/(codes|batches)\/([A-Za-z0-9-]+)\/(copy|revoke)$/.exec(path);
   if(codeAction&&method==="POST"&&(codeAction[3]==="copy"||codeAction[1]==="batches")){
@@ -41,10 +46,15 @@ async function api(request: Request, env: Env, ctx: ExecutionContext): Promise<R
   const revoke=/^\/api\/redemption\/codes\/([A-Za-z0-9-]+)\/revoke$/.exec(path);
   if(revoke && method==="POST"){await revokeCode(env,revoke[1]);return json({ok:true});}
   if (path === "/api/status" && method === "GET") {
-    const count = await env.DB.prepare("SELECT count(*) AS n,coalesce(sum(paused),0) AS paused FROM accounts WHERE deleted=0 AND (authorization_until IS NULL OR authorization_until>?)").bind(Date.now()).first<{n: number;paused:number}>();
+    const now=Date.now();
+    const count = await env.DB.prepare(`SELECT count(*) AS n,coalesce(sum(CASE WHEN verified=1 AND (authorization_until IS NULL OR authorization_until>?) THEN paused ELSE 0 END),0) AS paused,
+      coalesce(sum(CASE WHEN verified=1 AND authorization_until<=? THEN 1 ELSE 0 END),0) AS expired,
+      coalesce(sum(CASE WHEN verified=0 THEN 1 ELSE 0 END),0) AS verifying FROM accounts WHERE deleted=0
+      AND (authorization_until IS NULL OR authorization_until>? OR (grant_code_id IS NOT NULL AND authorization_until>?))`)
+      .bind(now,now,now,now-AUTHORIZATION_RETENTION_MS).first<{n:number;paused:number;expired:number;verifying:number}>();
     const cfg=settings(env),offset=cfg.timezone;
     return json({ network:{httpTimeoutSeconds:cfg.httpTimeoutMs/1000,runTimeoutSeconds:cfg.runTimeoutMs/1000,submitTimeoutSeconds:20},platform: "Cloudflare Workers", engine_ready:true, accounts_dir:"D1 accounts", timezone:`UTC${offset >= 0 ? "+" : ""}${offset}`,
-      account_count: count?.n ?? 0, paused_count:count?.paused ?? 0, execution:await executionView(env), scheduler: await scheduleView(env), server_time: localTime(Date.now(),offset) });
+      account_count: count?.n ?? 0, paused_count:count?.paused ?? 0,expired_count:count?.expired??0,verifying_count:count?.verifying??0, execution:await executionView(env), scheduler: await scheduleView(env), server_time: localTime(Date.now(),offset) });
   }
   if (path === "/api/device-id/extract" && method === "POST") {
     const body = await readJson(request);
@@ -77,7 +87,7 @@ async function api(request: Request, env: Env, ctx: ExecutionContext): Promise<R
         const {account}=await getAccount(env,name);
         if(notifyOption(account).method!==2 || !notifyOption(account).rcvOption)throw new AppError("请先保存并启用推送配置");
         await rateLimit(env,"notify-test:"+name,1,60_000);
-        const result=await sendNotify(account,`【测试推送】${name}`,"这是一条管理台测试消息，不会执行登录或签到。");
+        const result=await sendNotify(account,`【测试推送】${account.displayName||name}`,"这是一条管理台测试消息，不会执行登录或签到。");
         await saveLog(env,name,"测试推送",result,"仅测试当前账号已保存的通知渠道");
         return json({ok:!result.startsWith("推送失败"),result});
       }

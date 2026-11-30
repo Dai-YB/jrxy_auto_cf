@@ -82,7 +82,7 @@ export async function tick(env: Env, now = Date.now()): Promise<void> {
       env.DB.prepare(`INSERT OR IGNORE INTO jobs(id,account,mode,trigger,max_attempts,next_at,created_at,trigger_label,batch_id,sequence_no,account_version,priority,wave_no,checkpoint,target)
         SELECT ? || ':' || name,name,'submit','schedule',?,?,?,?,?,ROW_NUMBER() OVER(ORDER BY priority DESC,name)-1,pause_version,priority,
           CAST((ROW_NUMBER() OVER(PARTITION BY priority ORDER BY name)-1)/(SELECT concurrency_limit FROM batches WHERE id=?) AS INTEGER),submission_checkpoint,submission_checkpoint
-        FROM accounts WHERE deleted=0 AND paused=0 AND resume_after<? AND (authorization_until IS NULL OR authorization_until>?) AND EXISTS(SELECT 1 FROM batches WHERE id=? AND finished_at IS NULL)
+        FROM accounts WHERE deleted=0 AND verified=1 AND paused=0 AND resume_after<? AND (authorization_until IS NULL OR authorization_until>?) AND EXISTS(SELECT 1 FROM batches WHERE id=? AND finished_at IS NULL)
         AND EXISTS(SELECT 1 FROM schedule WHERE id=1 AND revision=? AND enabled=1 AND last_slot IS NOT ?)`)
         .bind(id, cfg.maxAttempts, now, now, label, id, id, slot,now, id, s.revision, String(slot)),
       env.DB.prepare(`UPDATE schedule SET last_slot=? WHERE id=1 AND revision=? AND enabled=1

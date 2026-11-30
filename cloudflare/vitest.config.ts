@@ -13,5 +13,5 @@ export default defineConfig({
       ENCRYPTION_KEY: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
     } }
   })],
-  test: { include: ["tests/**/*.test.ts"] }
+  test: { include: ["tests/**/*.test.ts"],setupFiles:["./tests/network-setup.ts"] }
 });

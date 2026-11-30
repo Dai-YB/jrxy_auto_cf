@@ -1,0 +1,14 @@
+ALTER TABLE accounts ADD COLUMN verified INTEGER NOT NULL DEFAULT 1 CHECK(verified IN(0,1));
+ALTER TABLE enrollment_attempts ADD COLUMN pending_account INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE enrollment_attempts ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE enrollment_attempts ADD COLUMN max_attempts INTEGER NOT NULL DEFAULT 3;
+ALTER TABLE enrollment_attempts ADD COLUMN next_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE enrollment_attempts ADD COLUMN report_pending INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE enrollment_attempts ADD COLUMN notified INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE enrollment_attempts ADD COLUMN notification_payload TEXT NOT NULL DEFAULT '';
+ALTER TABLE enrollment_attempts ADD COLUMN notification_result TEXT;
+ALTER TABLE enrollment_attempts ADD COLUMN report_owner TEXT;
+ALTER TABLE enrollment_attempts ADD COLUMN report_lease INTEGER NOT NULL DEFAULT 0;
+UPDATE enrollment_attempts SET attempts=1 WHERE status IN('verifying','ready');
+CREATE INDEX enrollment_retry_due ON enrollment_attempts(status,next_at,dispatched_at);
+CREATE INDEX enrollment_account ON enrollment_attempts(account_name);

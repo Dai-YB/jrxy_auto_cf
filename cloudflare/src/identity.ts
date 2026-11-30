@@ -12,6 +12,7 @@ export function displayName(value: unknown): string {
 export function identityKey(env: Env, school: string, username: string): string {
   return createHmac("sha256",env.ENCRYPTION_KEY).update(JSON.stringify(["account-identity",school.trim(),username.trim()])).digest("hex");
 }
-export function accountValid(row: {deleted?:number;authorization_until?:number|null}, now=Date.now()): boolean {
-  return !row.deleted && (row.authorization_until == null || row.authorization_until > now);
+export const AUTHORIZATION_RETENTION_MS=7*86400000;
+export function accountValid(row: {deleted?:number;verified?:number;authorization_until?:number|null}, now=Date.now()): boolean {
+  return !row.deleted && row.verified!==0 && (row.authorization_until == null || row.authorization_until > now);
 }

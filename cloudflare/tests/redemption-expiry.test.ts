@@ -42,8 +42,8 @@ describe("expiry at all execution gates",()=>{
     await updateSchedule(e,{enabled:true,time});await e.DB.prepare("UPDATE schedule SET effective_after=0").run();await enroll();await tick(e,Date.now());
     expect((await e.DB.prepare("SELECT count(*) AS n FROM jobs").first<any>()).n).toBe(0);
   });
-  it("cron removes expired grants but keeps manually created accounts and schedules them",async()=>{
-    const name=await enroll();await e.DB.prepare("UPDATE accounts SET authorization_until=? WHERE name=?").bind(Date.now()-1,name).run();
+  it("cron removes grants after retention but keeps manually created accounts and schedules them",async()=>{
+    const name=await enroll();await e.DB.prepare("UPDATE accounts SET authorization_until=? WHERE name=?").bind(Date.now()-7*86400000-1,name).run();
     await saveAccount(e,"manual",{schoolName:"其他学校",username:"other",password:"other-password",deviceId:"fixed-device",type:2},true);
     const now=Date.now(),time=new Date(now+8*3600_000).toISOString().slice(11,16);
     await e.DB.prepare("UPDATE schedule SET enabled=1,time=?,initialized=1,effective_after=0").bind(time).run();await tick(e,now);
@@ -58,14 +58,16 @@ describe("expiry at all execution gates",()=>{
   it("removes stored execution reports with the expired account and never recreates them",async()=>{
     const name=await enroll(),[id]=await enqueue(e,[name],"login"),run=vi.fn().mockResolvedValue({status:"success",message:"synthetic login"});
     await processJob(e,id,run);expect(await e.DB.prepare("SELECT count(*) FROM sign_log WHERE account=? AND diagnostic IS NOT NULL").bind(name).first("count(*)")).toBe(1);
-    await e.DB.prepare("UPDATE accounts SET authorization_until=? WHERE name=?").bind(Date.now()-1,name).run();await cleanupExpiredAccounts(e);
+    await e.DB.prepare("UPDATE accounts SET authorization_until=? WHERE name=?").bind(Date.now()-7*86400000-1,name).run();await cleanupExpiredAccounts(e);
     expect(await e.DB.prepare("SELECT count(*) FROM sign_log WHERE account=?").bind(name).first("count(*)")).toBe(0);
     await processJob(e,id,run);expect(run).toHaveBeenCalledTimes(1);expect(await e.DB.prepare("SELECT id FROM jobs WHERE id=?").bind(id).first()).toBeNull();
   });
   it("expiry during a failed scheduled attempt never starts another retry",async()=>{
     const name=await enroll();const [id]=await enqueue(e,[name],"submit");await e.DB.prepare("UPDATE jobs SET trigger='schedule',max_attempts=3 WHERE id=?").bind(id).run();
     const run=vi.fn(async()=>{await e.DB.prepare("UPDATE accounts SET authorization_until=? WHERE name=?").bind(Date.now()-1,name).run();return{status:"error",message:"network",retryable:true} as const;});
-    await processJob(e,id,run);expect(run).toHaveBeenCalledTimes(1);expect(await e.DB.prepare("SELECT id FROM jobs WHERE id=?").bind(id).first()).toBeNull();
+    await processJob(e,id,run);expect(run).toHaveBeenCalledTimes(1);expect(await e.DB.prepare("SELECT status FROM jobs WHERE id=?").bind(id).first("status")).toBe("done");
+    expect(JSON.parse((await e.DB.prepare("SELECT result FROM jobs WHERE id=?").bind(id).first<string>("result"))!).status).toBe("expired");
+    expect(await e.DB.prepare("SELECT name FROM accounts WHERE name=?").bind(name).first()).not.toBeNull();
     await processJob(e,id,run);expect(run).toHaveBeenCalledTimes(1);
   });
 });

@@ -136,9 +136,9 @@ describe("bounded persistent execution slots",()=>{
     const slots=(await e.DB.prepare("SELECT task_id FROM execution_slots WHERE lease_until>?").bind(Date.now()).all<any>()).results;
     expect(slots.map(row=>row.task_id).sort()).toEqual(["replacement","valid"]);
   });
-  it("keeps maintenance work bounded with expired accounts and abandoned authorizations",async()=>{
+  it.each(["retained","purged"])("keeps maintenance work bounded with %s accounts and abandoned authorizations",async retention=>{
     const {tick}=await import("../src/scheduler");const names=await users(3);
-    await e.DB.prepare("UPDATE accounts SET grant_code_id='expired',authorization_until=? WHERE name=?").bind(Date.now()-1,names[0]).run();
+    await e.DB.prepare("UPDATE accounts SET grant_code_id='expired',authorization_until=? WHERE name=?").bind(Date.now()-(retention==="purged"?7*86400000:0)-1,names[0]).run();
     const batch=await createCodeBatch(e,{quantity:1,schoolName:"模拟学校",type:2,lon:120,lat:30,address:"位置"}) as any,path="/api/public/redemption/start";
     await publicRedemption(new Request("https://manager.example"+path,{method:"POST",headers:{Origin:"https://manager.example","Content-Type":"application/json"},body:JSON.stringify({code:batch.codes[0],displayName:"模拟",username:"stale",password:"synthetic",receipt:randomBytes(32).toString("base64url"),consent:true})}),e,path);
     await e.DB.prepare("UPDATE enrollment_attempts SET expires_at=?").bind(Date.now()-1).run();

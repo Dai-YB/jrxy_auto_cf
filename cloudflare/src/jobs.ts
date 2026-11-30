@@ -5,7 +5,7 @@ import { redact, requireConfigured, seal } from "./security";
 import { safeDiagnostic, safeExecutionReport, safeRequestTrace } from "./diagnostics";
 import { localTime, settings } from "./config";
 import { accountValid } from "./identity";
-import { purgeGrantedAccount } from "./expiry";
+import { stopExpiredJobs } from "./expiry";
 import { AppError, EngineError, type Batch, type Env, type Job, type Mode, type Result } from "./types";
 import { expireSlots, ownsSlotSql, releaseSlot, reserveSlot, slotClaim, slotGate, syncGate } from "./execution";
 
@@ -19,12 +19,12 @@ export interface Admission {
   continued:number;
   completed:number;
   skipped:number;
-  reasons:{paused:number;busy:number;unavailable:number};
+  reasons:{paused:number;busy:number;unavailable:number;unverified:number};
 }
 export async function admitJobs(env:Env,names:string[],mode:Mode,triggerLabel="手动",batchRequest=false):Promise<Admission> {
   requireConfigured(env);
   names=[...new Set(names)];
-  const result:Admission={ids:[],total:names.length,created:0,continued:0,completed:0,skipped:0,reasons:{paused:0,busy:0,unavailable:0}};
+  const result:Admission={ids:[],total:names.length,created:0,continued:0,completed:0,skipped:0,reasons:{paused:0,busy:0,unavailable:0,unverified:0}};
   if(!names.length)return result;
   if(!batchRequest&&names.length===1){
     const {row}=await getAccount(env,names[0]);
@@ -42,16 +42,17 @@ export async function admitJobs(env:Env,names:string[],mode:Mode,triggerLabel="�
       SELECT ? || ':' || a.name,a.name,?,'manual',?,?,?,?,ROW_NUMBER() OVER(ORDER BY a.priority DESC,CAST(n.key AS INTEGER))-1,a.pause_version,a.priority,
         CAST((ROW_NUMBER() OVER(PARTITION BY a.priority ORDER BY CAST(n.key AS INTEGER))-1)/(SELECT concurrency_limit FROM batches WHERE id=?) AS INTEGER),
         CASE WHEN ?='submit' THEN a.submission_checkpoint END,CASE WHEN ?='submit' THEN a.submission_checkpoint END
-      FROM json_each(?) n JOIN accounts a ON a.name=n.value WHERE a.deleted=0 AND (a.authorization_until IS NULL OR a.authorization_until>?) AND (?!='submit' OR a.paused=0)
+      FROM json_each(?) n JOIN accounts a ON a.name=n.value WHERE a.deleted=0 AND a.verified=1 AND (a.authorization_until IS NULL OR a.authorization_until>?) AND (?!='submit' OR a.paused=0)
         AND NOT EXISTS(SELECT 1 FROM jobs old WHERE old.account=a.name AND ${related})`)
       .bind(batchId,mode,now,now,triggerLabel,batchId,batchId,mode,mode,input,now,mode,mode),
-    env.DB.prepare(`SELECT a.name,a.deleted,a.paused,a.authorization_until,j.id,j.mode,j.status,j.report_pending,j.batch_id FROM json_each(?) n
+    env.DB.prepare(`SELECT a.name,a.deleted,a.verified,a.paused,a.authorization_until,j.id,j.mode,j.status,j.report_pending,j.batch_id FROM json_each(?) n
       LEFT JOIN accounts a ON a.name=n.value LEFT JOIN jobs j ON j.id=(SELECT old.id FROM jobs old WHERE old.account=a.name AND ${related}
         ORDER BY CASE WHEN ${active} THEN 0 ELSE 1 END,CASE WHEN ${active} THEN old.created_at END,old.created_at DESC,old.rowid DESC LIMIT 1)
       ORDER BY CAST(n.key AS INTEGER)`).bind(input,mode),
     env.DB.prepare("DELETE FROM batches WHERE id=? AND NOT EXISTS(SELECT 1 FROM jobs WHERE batch_id=?)").bind(batchId,batchId)
   ]);
-  for(const row of rows[2].results as unknown as Array<{name:string|null;deleted:number;paused:number;authorization_until:number|null;id:string|null;mode:Mode;status:string;report_pending:number;batch_id:string}>){
+  for(const row of rows[2].results as unknown as Array<{name:string|null;deleted:number;verified:number;paused:number;authorization_until:number|null;id:string|null;mode:Mode;status:string;report_pending:number;batch_id:string}>){
+    if(row.name&&!row.deleted&&row.verified===0){result.reasons.unverified++;continue;}
     if(!row.name||!accountValid(row,now)){result.reasons.unavailable++;continue;}
     if(mode==="submit"&&row.paused){result.reasons.paused++;continue;}
     if(!row.id||row.mode!==mode||(mode!=="submit"&&row.batch_id!==batchId)){result.reasons.busy++;continue;}
@@ -60,7 +61,7 @@ export async function admitJobs(env:Env,names:string[],mode:Mode,triggerLabel="�
     else if(row.status==="done"&&!row.report_pending)result.completed++;
     else result.continued++;
   }
-  result.skipped=result.reasons.paused+result.reasons.busy+result.reasons.unavailable;
+  result.skipped=result.reasons.paused+result.reasons.busy+result.reasons.unavailable+result.reasons.unverified;
   if(!batchRequest&&names.length===1&&!result.ids.length)throw new AppError(result.reasons.paused?"账号已暂停，请恢复后再签到":"该账号已有待执行任务或已失效，请查看任务状态，不能重复执行",409);
   return result;
 }
@@ -71,13 +72,24 @@ export async function enqueue(env: Env, names: string[], mode: Mode, triggerLabe
 export async function advanceBatch(env: Env, id: string, now = Date.now()): Promise<void> {
   const batch = await env.DB.prepare("SELECT * FROM batches WHERE id=? AND finished_at IS NULL").bind(id).first<Batch>();
   if (!batch) return;
-  const jobs = (await env.DB.prepare("SELECT * FROM jobs WHERE batch_id=? ORDER BY sequence_no").bind(id).all<Job>()).results;
-  if (jobs.some(j => j.report_pending || j.status === "running")) return;
-  if (!jobs.length) {
+  // 推进只需状态和时间，避免每完成一个账号都把整批逐请求诊断读回Worker。
+  const state=await env.DB.prepare(`SELECT count(*) AS total,
+    coalesce(sum(report_pending=1 OR status='running'),0) AS busy,
+    coalesce(sum(status!='done'),0) AS unfinished,
+    coalesce(sum(status='pending'),0) AS pending,
+    coalesce(sum(status='pending' AND attempts<?),0) AS unstarted,
+    max(CASE WHEN status='pending' THEN next_at END) AS next_at,
+    max(CASE WHEN status='pending' AND json_valid(result) THEN coalesce(json_extract(result,'$.transientFailure'),0) ELSE 0 END) AS transient
+    FROM jobs WHERE batch_id=?`).bind(batch.round,id).first<{total:number;busy:number;unfinished:number;pending:number;unstarted:number;next_at:number|null;transient:number}>();
+  if (!state || state.busy) return;
+  if (!state.total) {
     await env.DB.prepare("UPDATE batches SET finished_at=?,summary='没有可用账号',detail='' WHERE id=? AND finished_at IS NULL AND NOT EXISTS(SELECT 1 FROM jobs WHERE batch_id=?)").bind(now,id,id).run();
     return;
   }
-  if (jobs.every(j => j.status === "done")) {
+  if (!state.unfinished) {
+    const jobs=(await env.DB.prepare(`SELECT account,CASE WHEN result IS NOT NULL THEN
+      json_object('status',json_extract(result,'$.status'),'message',json_extract(result,'$.message')) END AS result
+      FROM jobs WHERE batch_id=? ORDER BY sequence_no`).bind(id).all<{account:string;result:string|null}>()).results;
     const counts: Record<string, number> = {};
     const lines = jobs.map(job => {
       const result = job.result ? classify(JSON.parse(job.result)) : "执行异常";
@@ -100,14 +112,11 @@ export async function advanceBatch(env: Env, id: string, now = Date.now()): Prom
     void results;
     return;
   }
-  const pending = jobs.filter(j => j.status === "pending");
-  if (!pending.length || pending.some(j => j.attempts < batch.round)) return;
+  if (!state.pending || state.unstarted) return;
   // 整轮结束后才开始重试等待，不让失败账号抢在本轮剩余账号之前重试。
   const nextRound = batch.round+1;
-  const due = Math.max(now + settings(env).retryMs, ...pending.map(j => j.next_at));
-  const fallback=batch.concurrency_limit>1&&pending.some(job=>{
-    try{return Boolean(job.result&&JSON.parse(job.result).transientFailure);}catch{return false;}
-  });
+  const due = Math.max(now + settings(env).retryMs, state.next_at??0);
+  const fallback=batch.concurrency_limit>1&&Boolean(state.transient);
   const ready="NOT EXISTS(SELECT 1 FROM jobs j WHERE j.batch_id=batches.id AND (j.report_pending=1 OR j.status='running' OR (j.status='pending' AND j.attempts<batches.round)))";
   await env.DB.batch([
     env.DB.prepare(`UPDATE jobs SET next_at=max(next_at,?),dispatched_at=0,wave_no=CASE WHEN ? THEN sequence_no ELSE wave_no END
@@ -160,8 +169,10 @@ export async function dispatch(env: Env, limit=3): Promise<void> {
 }
 
 async function finishReport(env: Env, job: Job, owner: string): Promise<void> {
-  const eligibility=await env.DB.prepare("SELECT deleted,authorization_until FROM accounts WHERE name=?").bind(job.account).first<{deleted:number;authorization_until:number|null}>();
-  if(!eligibility || !accountValid(eligibility))return;
+  const eligibility=await env.DB.prepare("SELECT deleted,verified,authorization_until FROM accounts WHERE name=?").bind(job.account).first<{deleted:number;authorization_until:number|null}>();
+  if(!eligibility || !accountValid(eligibility)){
+    await stopExpiredJobs(env,Date.now(),job.account);if(job.batch_id)await advanceBatch(env,job.batch_id);return;
+  }
   let result = JSON.parse(job.result!) as Result;
   let retry = job.status === "pending";
   // 报告阶段也要核对暂停版本，避免暂停发生在重试结果落盘之后而旧任务仍显示为待重试。
@@ -186,11 +197,11 @@ async function finishReport(env: Env, job: Job, owner: string): Promise<void> {
     else if (retry) push = `推送跳过（${result.retryAction==="verify"?"提交待确认，下一轮仅复查":"本轮执行异常"}；整轮结束后等待${settings(env).retryMs / 60_000}分钟，剩余${Math.max(0,job.max_attempts-job.attempts)}次）`;
     else if (job.mode === "dry" || job.mode === "submit") {
       const notifyClaim = await env.DB.prepare(`UPDATE jobs SET notified=1 WHERE id=? AND owner=? AND notified=0
-        AND report_pending=1 AND ${reportLease("jobs")} AND EXISTS(SELECT 1 FROM accounts a WHERE a.name=jobs.account AND a.deleted=0 AND (a.authorization_until IS NULL OR a.authorization_until>?)) RETURNING id`).bind(job.id, owner,Date.now()).first();
+        AND report_pending=1 AND ${reportLease("jobs")} AND EXISTS(SELECT 1 FROM accounts a WHERE a.name=jobs.account AND a.deleted=0 AND a.verified=1 AND (a.authorization_until IS NULL OR a.authorization_until>?)) RETURNING id`).bind(job.id, owner,Date.now()).first();
       if (notifyClaim) {
         try {
           const { account } = await getAccount(env, job.account);
-          const content = notification(job.account, result, trigger, job.mode === "dry",
+          const content = notification(account.displayName||job.account, result, trigger, job.mode === "dry",
             job.attempt_started_at ?? job.created_at, job.finished_at ?? Date.now(), settings(env).timezone);
           push = await sendNotify(account, content.title, content.message);
         } catch { push = "推送失败：无法读取账号通知配置"; }
@@ -209,7 +220,7 @@ async function finishReport(env: Env, job: Job, owner: string): Promise<void> {
   await env.DB.batch([
     env.DB.prepare(`INSERT INTO sign_log(ts,account,kind,result,detail,batch_id,diagnostic) SELECT ?,account,?,?,?,batch_id,? FROM jobs
       WHERE id=? AND owner=? AND report_pending=1 AND lease_until>? AND ${ownsSlotSql("job")}
-      AND EXISTS(SELECT 1 FROM accounts a WHERE a.name=jobs.account AND a.deleted=0 AND (a.authorization_until IS NULL OR a.authorization_until>?))`)
+      AND EXISTS(SELECT 1 FROM accounts a WHERE a.name=jobs.account AND a.deleted=0 AND a.verified=1 AND (a.authorization_until IS NULL OR a.authorization_until>?))`)
       .bind(now,`${trigger}${action}[${job.account}]`,label,((result.detail||result.message)+`\n\n本账号已执行${job.attempts}次，最多${job.max_attempts}次；${retry?"整轮结束后进入下一轮":"本次任务已结束（不等同签到成功）"}`+(push?`\n[${push}]`:"")).slice(-4000),executionReport?JSON.stringify(executionReport):null,job.id,owner,now,job.id,owner,now,now),
     env.DB.prepare(`UPDATE batches SET last_finished_at=? WHERE id=? AND EXISTS
       (SELECT 1 FROM jobs WHERE id=? AND owner=? AND report_pending=1 AND ${reportLease("jobs",now)})`).bind(now, job.batch_id, job.id, owner),
@@ -236,8 +247,11 @@ export async function processJob(env: Env, id: string, run = execute, deliveryTo
   }
   if (!job || (job.status === "done" && !job.report_pending)) {if(deliveryToken)await releaseSlot(env,"job",id,null,deliveryToken);return;}
   if(job.lease_until>now)return;
-  const eligibility=await env.DB.prepare("SELECT deleted,authorization_until FROM accounts WHERE name=?").bind(job.account).first<{deleted:number;authorization_until:number|null}>();
-  if(!eligibility||!accountValid(eligibility,now)){await purgeGrantedAccount(env,job.account);if(deliveryToken)await releaseSlot(env,"job",id,null,deliveryToken);return;}
+  const eligibility=await env.DB.prepare("SELECT deleted,verified,authorization_until FROM accounts WHERE name=?").bind(job.account).first<{deleted:number;authorization_until:number|null}>();
+  if(!eligibility||!accountValid(eligibility,now)){
+    await stopExpiredJobs(env,now,job.account);if(job.batch_id)await advanceBatch(env,job.batch_id,now);
+    if(deliveryToken)await releaseSlot(env,"job",id,null,deliveryToken);return;
+  }
   const batch = await env.DB.prepare("SELECT * FROM batches WHERE id=?").bind(job.batch_id).first<Batch>();
   if (!batch || batch.finished_at) {if(deliveryToken)await releaseSlot(env,"job",id,null,deliveryToken);return;}
   if (!job.report_pending && (job.status !== "pending" || job.attempts >= batch.round)) {
@@ -307,7 +321,7 @@ export async function processJob(env: Env, id: string, run = execute, deliveryTo
               env.DB.prepare(`UPDATE jobs SET checkpoint=?,target=? WHERE id=? AND owner=? AND status='running'
                 AND lease_until>? AND ${ownsSlotSql("job")}
                 AND EXISTS(SELECT 1 FROM account_locks l WHERE l.account=jobs.account AND l.owner=? AND l.lease_until>?)
-                AND EXISTS(SELECT 1 FROM accounts a WHERE a.name=jobs.account AND a.deleted=0 AND a.paused=0 AND a.pause_version=jobs.account_version AND (a.authorization_until IS NULL OR a.authorization_until>?)) RETURNING id`)
+                AND EXISTS(SELECT 1 FROM accounts a WHERE a.name=jobs.account AND a.deleted=0 AND a.verified=1 AND a.paused=0 AND a.pause_version=jobs.account_version AND (a.authorization_until IS NULL OR a.authorization_until>?)) RETURNING id`)
                 .bind(serialized,serialized,id,owner,checkedAt,id,owner,checkedAt,owner,checkedAt,checkedAt),
               env.DB.prepare(`UPDATE accounts SET submission_checkpoint=? WHERE name=? AND deleted=0 AND EXISTS(SELECT 1 FROM jobs WHERE id=? AND owner=? AND status='running' AND checkpoint=? AND ${reportLease("jobs",checkedAt)}) RETURNING name`)
                 .bind(serialized,current.account,id,owner,serialized)
@@ -339,8 +353,10 @@ export async function processJob(env: Env, id: string, run = execute, deliveryTo
         result = { status: "fail", message: e instanceof AppError ? e.message : "任务无法读取配置或执行，请检查账号与服务设置" };
       }
       if(persistenceFailed)throw new Error("任务持久化暂不可用，保留检查点等待恢复");
-      const stillValid=await env.DB.prepare("SELECT deleted,authorization_until FROM accounts WHERE name=?").bind(current.account).first<{deleted:number;authorization_until:number|null}>();
-      if(!stillValid||!accountValid(stillValid)){await purgeGrantedAccount(env,current.account);return;}
+      const stillValid=await env.DB.prepare("SELECT deleted,verified,authorization_until FROM accounts WHERE name=?").bind(current.account).first<{deleted:number;authorization_until:number|null}>();
+      if(!stillValid||!accountValid(stillValid)){
+        await stopExpiredJobs(env,Date.now(),current.account);if(current.batch_id)await advanceBatch(env,current.batch_id);return;
+      }
       if(current.mode==="submit" && result.retryable) {
         const state=await env.DB.prepare("SELECT paused,pause_version FROM accounts WHERE name=? AND deleted=0").bind(current.account).first<{paused:number;pause_version:number}>();
         if(!state || state.paused || state.pause_version!==current.account_version)result={...result,status:"paused",retryable:false,message:"任务未完成，但账号已暂停或恢复过；不再重试旧任务"};
@@ -365,7 +381,7 @@ export async function processJob(env: Env, id: string, run = execute, deliveryTo
         AND ${ownsSlotSql("job")}`).bind(rangeConfig,current.account,finished,id,owner,finished,id,owner,finished));
       statements.push(env.DB.prepare(`UPDATE jobs SET status=?,result=?,next_at=?,finished_at=?,report_pending=1,dispatched_at=0,notification_result=NULL,notified=0,recoveries=0,
         checkpoint=CASE WHEN ?=1 THEN NULL ELSE checkpoint END
-        WHERE id=? AND owner=? AND status='running' AND lease_until>? AND ${ownsSlotSql("job")} AND EXISTS(SELECT 1 FROM accounts a WHERE a.name=jobs.account AND a.deleted=0 AND (a.authorization_until IS NULL OR a.authorization_until>?)) RETURNING *`)
+        WHERE id=? AND owner=? AND status='running' AND lease_until>? AND ${ownsSlotSql("job")} AND EXISTS(SELECT 1 FROM accounts a WHERE a.name=jobs.account AND a.deleted=0 AND a.verified=1 AND (a.authorization_until IS NULL OR a.authorization_until>?)) RETURNING *`)
         .bind(retry ? "pending" : "done", JSON.stringify(result), finished + (retry ? cfg.retryMs : 0), retry ? null : finished,
           clearCheckpoint ? 1 : 0,id,owner,finished,id,owner,finished,finished));
       const saved = await env.DB.batch(statements);
@@ -392,7 +408,7 @@ export async function jobView(env: Env, ids: string[]): Promise<Record<string, u
   const rows = await env.DB.prepare(`SELECT j.id,j.account,j.mode,j.trigger,j.status,j.attempts,j.max_attempts,j.created_at,j.finished_at,j.result,j.next_at,j.report_pending,
     j.checkpoint IS NOT NULL AS verification_pending,b.round,b.round_due,b.concurrency_limit,b.fallback_reason
     FROM jobs j JOIN batches b ON b.id=j.batch_id WHERE j.id IN (${ids.map(() => "?").join(",")})
-    AND EXISTS(SELECT 1 FROM accounts a WHERE a.name=j.account AND a.deleted=0 AND (a.authorization_until IS NULL OR a.authorization_until>?)) ORDER BY j.created_at,j.sequence_no`).bind(...ids,now).all<any>();
+    AND EXISTS(SELECT 1 FROM accounts a WHERE a.name=j.account AND a.deleted=0 AND a.verified=1 AND (a.authorization_until IS NULL OR a.authorization_until>?)) ORDER BY j.created_at,j.sequence_no`).bind(...ids,now).all<any>();
   return rows.results.map(row=>{
     const result=row.result?JSON.parse(row.result):null;
     if(result)result.executionReport=safeExecutionReport(result.executionReport)??undefined;

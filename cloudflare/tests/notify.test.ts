@@ -13,12 +13,15 @@ describe("original notification behavior",()=>{
     const result={status:"success",message:"SUCCESS",detail:"签到过程\nSUCCESS"} as const;
     const start=Date.parse("2026-11-10T14:05:00Z");
     const content=notification("alice",result,"批量",false,start,start+1000);
-    expect(content.title).toBe("【签到成功】alice");
+    expect(content.title).toBe("alice 签到成功");
     expect(content.message).toContain("- 触发：批量签到");
     expect(content.message).toContain("- 开始：2026-11-10 22:05:00");
     expect(content.message).toContain("- 结束：2026-11-10 22:05:01");
     expect(content.message).toContain("```\n签到过程\nSUCCESS\n```");
     expect(classify({status:"fail",message:"坐标不在范围"})).toBe("签到失败：坐标不在范围");
+  });
+  it("keeps the outcome visible even when the display name is long",()=>{
+    const result=notification("名".repeat(50),{status:"error",message:"temporary"},"定时",false,0,1000);expect([...result.title]).toHaveLength(32);expect(result.title).toMatch(/ 签到失败$/);
   });
   it("uses title/desp form fields and original response classifications",async()=>{
     const transport=vi.fn().mockResolvedValue(new Response('{"code":0}'));

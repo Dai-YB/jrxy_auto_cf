@@ -41,6 +41,7 @@ export interface AccountRow {
   config: string;
   device_id: string;
   deleted: number;
+  verified: number;
   created_at: number;
   paused: number;
   pause_version: number;
