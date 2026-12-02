@@ -78,9 +78,8 @@ export async function advanceBatch(env: Env, id: string, now = Date.now()): Prom
     coalesce(sum(status!='done'),0) AS unfinished,
     coalesce(sum(status='pending'),0) AS pending,
     coalesce(sum(status='pending' AND attempts<?),0) AS unstarted,
-    max(CASE WHEN status='pending' THEN next_at END) AS next_at,
-    max(CASE WHEN status='pending' AND json_valid(result) THEN coalesce(json_extract(result,'$.transientFailure'),0) ELSE 0 END) AS transient
-    FROM jobs WHERE batch_id=?`).bind(batch.round,id).first<{total:number;busy:number;unfinished:number;pending:number;unstarted:number;next_at:number|null;transient:number}>();
+    max(CASE WHEN status='pending' THEN next_at END) AS next_at
+    FROM jobs WHERE batch_id=?`).bind(batch.round,id).first<{total:number;busy:number;unfinished:number;pending:number;unstarted:number;next_at:number|null}>();
   if (!state || state.busy) return;
   if (!state.total) {
     await env.DB.prepare("UPDATE batches SET finished_at=?,summary='没有可用账号',detail='' WHERE id=? AND finished_at IS NULL AND NOT EXISTS(SELECT 1 FROM jobs WHERE batch_id=?)").bind(now,id,id).run();
@@ -116,14 +115,15 @@ export async function advanceBatch(env: Env, id: string, now = Date.now()): Prom
   // 整轮结束后才开始重试等待，不让失败账号抢在本轮剩余账号之前重试。
   const nextRound = batch.round+1;
   const due = Math.max(now + settings(env).retryMs, state.next_at??0);
-  const fallback=batch.concurrency_limit>1&&Boolean(state.transient);
+  // 首轮保留分组并发；所有后续重试轮统一串行，不依赖错误分类是否带网络异常标记。
+  const fallback=batch.concurrency_limit>1;
   const ready="NOT EXISTS(SELECT 1 FROM jobs j WHERE j.batch_id=batches.id AND (j.report_pending=1 OR j.status='running' OR (j.status='pending' AND j.attempts<batches.round)))";
   await env.DB.batch([
     env.DB.prepare(`UPDATE jobs SET next_at=max(next_at,?),dispatched_at=0,wave_no=CASE WHEN ? THEN sequence_no ELSE wave_no END
       WHERE batch_id=? AND status='pending' AND EXISTS(SELECT 1 FROM batches WHERE id=? AND round=? AND finished_at IS NULL AND ${ready})`)
       .bind(due,fallback?1:0,id,id,batch.round),
     env.DB.prepare(`UPDATE batches SET round=?,round_due=?,concurrency_limit=CASE WHEN ? THEN 1 ELSE concurrency_limit END,
-      fallback_reason=CASE WHEN ? THEN '上游请求异常，后续重试轮使用串行' ELSE fallback_reason END
+      fallback_reason=CASE WHEN ? THEN '稳定性优先，所有重试轮使用串行' ELSE fallback_reason END
       WHERE id=? AND round=? AND finished_at IS NULL AND ${ready}`)
       .bind(nextRound,due,fallback?1:0,fallback?1:0,id,batch.round)
   ]);

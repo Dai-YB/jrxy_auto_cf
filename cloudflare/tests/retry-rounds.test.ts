@@ -50,12 +50,52 @@ describe("round retries through durable dispatch",()=>{
     const a=await e.DB.prepare("SELECT result FROM jobs WHERE account='a'").first<{result:string}>();expect(JSON.parse(a!.result).status).toBe("error");
     expect((await e.DB.prepare("SELECT summary FROM batches").first<any>()).summary).toContain("执行异常");
   });
-  it("reduces only the retry round to serial after upstream timeouts",async()=>{
-    await updateExecution(e,{parallelism:2});const ids=await makeScheduled();
-    const fail=vi.fn().mockResolvedValue({status:"error",message:"timeout",retryable:true,transientFailure:true});
-    await Promise.all(ids.slice(0,2).map(id=>processJob(e,id,fail)));await processJob(e,ids[2],vi.fn().mockResolvedValue({status:"success",message:"ok"}));
-    const batch=await e.DB.prepare("SELECT * FROM batches").first<any>();expect(batch.round).toBe(2);expect(batch.concurrency_limit).toBe(1);
-    expect(await e.DB.prepare("SELECT parallelism FROM execution_settings").first("parallelism")).toBe(2);
+  it.each([2,3].flatMap(parallelism=>[
+    {parallelism,status:"error" as const,transientFailure:undefined},
+    {parallelism,status:"error" as const,transientFailure:true},
+    {parallelism,status:"uncertain" as const,transientFailure:false}
+  ]))("serializes every retry round: concurrency $parallelism, $status, transient $transientFailure",async({parallelism,status,transientFailure})=>{
+    await updateExecution(e,{parallelism});const ids=await makeScheduled();
+    const result={status,message:"synthetic retryable failure",retryable:true,transientFailure};
+    const checkpoint={signInstanceWid:"target",signWid:"sign"};
+    const fail=vi.fn(async(_a,_d,_m,options)=>{
+      if(status==="uncertain")await options.beforeSubmit(checkpoint);
+      return result;
+    });
+    await Promise.all(ids.slice(0,2).map(id=>processJob(e,id,fail)));
+    expect(await e.DB.prepare("SELECT round FROM batches").first("round")).toBe(1);
+    await processJob(e,ids[0],fail);expect(fail).toHaveBeenCalledTimes(2);
+    await processJob(e,ids[2],vi.fn().mockResolvedValue({status:"success",message:"ok"}));
+    const batch=await e.DB.prepare("SELECT * FROM batches").first<any>();
+    expect(batch).toMatchObject({round:2,concurrency_limit:1,fallback_reason:"稳定性优先，所有重试轮使用串行"});
+    expect(await e.DB.prepare("SELECT parallelism FROM execution_settings").first("parallelism")).toBe(parallelism);
+    e.JRXY_INTERVAL="10";
+    let clock=batch.round_due;const now=vi.spyOn(Date,"now").mockImplementation(()=>clock);
+    try{
+      (e.JOBS.send as any).mockClear();await dispatch(e);
+      expect(e.JOBS.send).toHaveBeenCalledTimes(1);
+      const first=(e.JOBS.send as any).mock.calls[0][0];expect(first.id).toBe(ids[0]);
+      const entered=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
+      let recovered:unknown;
+      const running=processJob(e,first.id,async(_a,_d,_m,options)=>{
+        recovered=options?.checkpoint;entered.resolve();await release.promise;return result;
+      },first.deliveryToken);
+      await entered.promise;
+      const next=vi.fn().mockResolvedValue(result);
+      try{
+        expect(recovered).toEqual(status==="uncertain"?checkpoint:undefined);
+        await processJob(e,ids[1],next);expect(next).not.toHaveBeenCalled();
+        await dispatch(e);expect(e.JOBS.send).toHaveBeenCalledTimes(1);
+      }finally{release.resolve();await running;}
+      expect(await e.DB.prepare("SELECT next_at FROM jobs WHERE id=?").bind(ids[1]).first("next_at")).toBe(clock+10000);
+      await dispatch(e);expect(e.JOBS.send).toHaveBeenCalledTimes(2);
+      const second=(e.JOBS.send as any).mock.calls[1][0];expect(second.id).toBe(ids[1]);
+      expect(await processJob(e,second.id,next,second.deliveryToken)).toEqual({retryAfter:10});
+      expect(next).not.toHaveBeenCalled();clock+=10000;
+      await processJob(e,second.id,next,second.deliveryToken);expect(next).toHaveBeenCalledTimes(1);
+      expect(await e.DB.prepare("SELECT round,concurrency_limit,round_due FROM batches").first()).toEqual({round:3,concurrency_limit:1,round_due:clock+1000});
+      expect(await e.DB.prepare("SELECT attempts FROM jobs WHERE id=?").bind(ids[2]).first("attempts")).toBe(1);
+    }finally{now.mockRestore();}
   });
   it("defers an early queue message without consuming attempts or losing its reservation",async()=>{
     await users();const [id]=await enqueue(e,["a"],"dry");await e.DB.prepare("UPDATE jobs SET next_at=? WHERE id=?").bind(Date.now()+30000,id).run();await dispatch(e);
